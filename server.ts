@@ -1,0 +1,164 @@
+import express from 'express';
+import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { Server as SocketIOServer } from 'socket.io';
+import { createServer as createViteServer } from 'vite';
+import { z } from 'zod';
+import { v4 as uuidv4 } from 'uuid';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+
+interface StreamEventRecord {
+  streamId: string;
+  topic: string;
+  event: string;
+  actorUid?: string;
+  targetUids: string[];
+  payload: Record<string, unknown>;
+  timestamp: string;
+  ip: string;
+  device: string;
+}
+
+const eventStreamBuffer: StreamEventRecord[] = [];
+const MAX_BUFFER = 250;
+
+const EmitEventSchema = z.object({
+  topic: z.string().min(1).max(64),
+  event: z.string().min(1).max(64),
+  actorUid: z.string().max(128).optional(),
+  targetUids: z.array(z.string().max(128)).max(50).default([]),
+  broadcastMarket: z.boolean().optional().default(false),
+  payload: z.record(z.string(), z.unknown()).default({}),
+});
+
+async function bootstrap() {
+  const app = express();
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '1mb' }));
+
+  const server = http.createServer(app);
+  const io = new SocketIOServer(server, {
+    cors: {
+      origin: true,
+      credentials: true,
+    },
+    transports: ['websocket', 'polling'],
+  });
+
+  io.on('connection', (socket) => {
+    socket.join('market:public');
+
+    socket.on('join:rooms', (data: { uid?: string; isAdmin?: boolean; shopIds?: string[]; providerId?: string }) => {
+      if (data?.uid) {
+        socket.join(`user:${data.uid}`);
+      }
+      if (data?.isAdmin) {
+        socket.join('role:admin');
+      }
+      if (Array.isArray(data?.shopIds)) {
+        data.shopIds.forEach((sid) => {
+          if (sid) socket.join(`shop:${sid}`);
+        });
+      }
+      if (data?.providerId) {
+        socket.join(`provider:${data.providerId}`);
+      }
+    });
+  });
+
+  function extractClientMeta(req: express.Request) {
+    const forwarded = req.headers['x-forwarded-for'];
+    const ip =
+      (Array.isArray(forwarded) ? forwarded[0] : forwarded?.split(',')[0]?.trim()) ||
+      req.ip ||
+      req.socket.remoteAddress ||
+      'unknown';
+    const device = String(req.headers['user-agent'] || 'Unknown Device').slice(0, 180);
+    return { ip, device };
+  }
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'malipo-market-realtime', timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/client-meta', (req, res) => {
+    res.json(extractClientMeta(req));
+  });
+
+  app.get('/api/stream/events', (_req, res) => {
+    res.json({ events: eventStreamBuffer.slice(0, 50) });
+  });
+
+  app.post('/api/events/emit', (req, res) => {
+    const parsed = EmitEventSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid event payload' });
+    }
+
+    const { topic, event, actorUid, targetUids, broadcastMarket, payload } = parsed.data;
+    const { ip, device } = extractClientMeta(req);
+    const record: StreamEventRecord = {
+      streamId: uuidv4(),
+      topic,
+      event,
+      actorUid,
+      targetUids,
+      payload,
+      timestamp: new Date().toISOString(),
+      ip,
+      device,
+    };
+
+    eventStreamBuffer.unshift(record);
+    if (eventStreamBuffer.length > MAX_BUFFER) {
+      eventStreamBuffer.pop();
+    }
+
+    // Broadcast via Socket.IO to targeted rooms + admin
+    const uniqueRooms = new Set<string>(['role:admin']);
+    targetUids.forEach((u) => {
+      if (u) uniqueRooms.add(`user:${u}`);
+    });
+    if (actorUid) {
+      uniqueRooms.add(`user:${actorUid}`);
+    }
+    if (broadcastMarket) {
+      uniqueRooms.add('market:public');
+    }
+
+    uniqueRooms.forEach((room) => {
+      io.to(room).emit(event, record);
+      io.to(room).emit('malipo:sync', record);
+    });
+
+    return res.json({ dispatched: true, streamId: record.streamId, ip, device });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Malipo Market server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+bootstrap().catch((err) => {
+  console.error('Failed to start Malipo Market server:', err);
+  process.exit(1);
+});

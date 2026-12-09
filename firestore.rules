@@ -1,0 +1,694 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider == 'google.com'
+      );
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'mudigoomondi@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isNonNegNumber(n) {
+      return (n is int || n is float) && n >= 0 && n <= 1000000000000;
+    }
+
+    function isStr(v, maxLen) {
+      return v is string && v.size() <= maxLen;
+    }
+
+    function isOptStr(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'userId', 'walletId', 'fullName', 'email', 'role', 'isSeller', 'isProvider', 'status']) &&
+        data.keys().hasOnly(['uid', 'userId', 'walletId', 'fullName', 'email', 'phone', 'county', 'town', 'avatarUrl', 'role', 'isSeller', 'isProvider', 'status', 'twoFactorEnabled', 'createdAt', 'updatedAt']) &&
+        isStr(data.uid, 128) &&
+        isStr(data.userId, 64) &&
+        isStr(data.walletId, 64) &&
+        isStr(data.fullName, 120) &&
+        isStr(data.email, 160) &&
+        isOptStr(data, 'phone', 32) &&
+        isOptStr(data, 'county', 64) &&
+        isOptStr(data, 'town', 64) &&
+        isOptStr(data, 'avatarUrl', 512) &&
+        data.role in ['buyer', 'seller', 'provider', 'admin'] &&
+        data.isSeller is bool &&
+        data.isProvider is bool &&
+        data.status in ['ACTIVE', 'SUSPENDED'];
+    }
+
+    function isValidUserDirectory(data) {
+      return data.keys().hasAll(['uid', 'userId', 'walletId', 'displayName']) &&
+        data.keys().hasOnly(['uid', 'userId', 'walletId', 'displayName', 'emailLower', 'isSeller', 'isProvider']) &&
+        isStr(data.uid, 128) &&
+        isStr(data.userId, 64) &&
+        isStr(data.walletId, 64) &&
+        isStr(data.displayName, 120) &&
+        isOptStr(data, 'emailLower', 160);
+    }
+
+    function isValidWallet(data) {
+      return data.keys().hasAll(['uid', 'walletId', 'userId', 'currency', 'availableKsh', 'lockedKsh', 'escrowKsh', 'pendingKsh']) &&
+        data.keys().hasOnly(['uid', 'walletId', 'userId', 'currency', 'availableKsh', 'lockedKsh', 'escrowKsh', 'pendingKsh', 'updatedAt']) &&
+        isStr(data.uid, 128) &&
+        isStr(data.walletId, 64) &&
+        isStr(data.userId, 64) &&
+        data.currency == 'KSH' &&
+        isNonNegNumber(data.availableKsh) &&
+        isNonNegNumber(data.lockedKsh) &&
+        isNonNegNumber(data.escrowKsh) &&
+        isNonNegNumber(data.pendingKsh);
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['id', 'name', 'slug', 'subcategories', 'active']) &&
+        data.keys().hasOnly(['id', 'name', 'slug', 'subcategories', 'active']) &&
+        isStr(data.id, 64) &&
+        isStr(data.name, 80) &&
+        isStr(data.slug, 80) &&
+        data.subcategories is list &&
+        data.subcategories.size() <= 40 &&
+        data.active is bool;
+    }
+
+    function isValidShop(data) {
+      return data.keys().hasAll(['id', 'ownerUid', 'name', 'county', 'town', 'address', 'status']) &&
+        data.keys().hasOnly(['id', 'ownerUid', 'ownerName', 'name', 'description', 'county', 'town', 'address', 'phone', 'email', 'businessHours', 'logoUrl', 'bannerUrl', 'rating', 'reviewCount', 'status', 'createdAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.ownerUid, 128) &&
+        isStr(data.name, 120) &&
+        isStr(data.county, 64) &&
+        isStr(data.town, 64) &&
+        isStr(data.address, 200) &&
+        isOptStr(data, 'ownerName', 120) &&
+        isOptStr(data, 'description', 1500) &&
+        isOptStr(data, 'phone', 32) &&
+        isOptStr(data, 'email', 160) &&
+        isOptStr(data, 'businessHours', 120) &&
+        isOptStr(data, 'logoUrl', 512) &&
+        isOptStr(data, 'bannerUrl', 512) &&
+        data.status in ['ACTIVE', 'SUSPENDED'];
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['id', 'shopId', 'ownerUid', 'name', 'priceKsh', 'category', 'quantity', 'status']) &&
+        data.keys().hasOnly(['id', 'shopId', 'shopName', 'ownerUid', 'name', 'description', 'priceKsh', 'category', 'subcategory', 'brand', 'model', 'condition', 'quantity', 'sku', 'warranty', 'deliveryInfo', 'deliveryFeeKsh', 'deliveryRegions', 'county', 'town', 'images', 'featured', 'trending', 'lipaPolePoleEnabled', 'minDepositPercent', 'installmentTermsSummary', 'rating', 'reviewCount', 'status', 'createdAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.shopId, 64) &&
+        isStr(data.ownerUid, 128) &&
+        isStr(data.name, 160) &&
+        isNonNegNumber(data.priceKsh) &&
+        isStr(data.category, 80) &&
+        isNonNegNumber(data.quantity) &&
+        data.status in ['ACTIVE', 'OUT_OF_STOCK', 'SUSPENDED', 'REMOVED'] &&
+        isOptStr(data, 'shopName', 120) &&
+        isOptStr(data, 'description', 3000) &&
+        isOptStr(data, 'subcategory', 80) &&
+        isOptStr(data, 'brand', 80) &&
+        isOptStr(data, 'model', 80) &&
+        isOptStr(data, 'sku', 64) &&
+        isOptStr(data, 'warranty', 160) &&
+        isOptStr(data, 'deliveryInfo', 300) &&
+        isOptStr(data, 'installmentTermsSummary', 240) &&
+        isOptStr(data, 'county', 64) &&
+        isOptStr(data, 'town', 64) &&
+        (!('images' in data) || (data.images is list && data.images.size() <= 10));
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['id', 'orderCode', 'escrowCode', 'buyerUid', 'sellerUid', 'productId', 'totalPriceKsh', 'paidKsh', 'remainingKsh', 'escrowBalanceKsh', 'status']) &&
+        data.keys().hasOnly(['id', 'orderCode', 'escrowCode', 'buyerUid', 'buyerName', 'sellerUid', 'shopId', 'shopName', 'productId', 'productName', 'productImage', 'productSnapshot', 'paymentHistory', 'approvalHistory', 'shopValidatedAvailable', 'disputeId', 'purchaseMode', 'totalPriceKsh', 'initialDepositKsh', 'installmentAmountKsh', 'frequency', 'paidKsh', 'remainingKsh', 'escrowBalanceKsh', 'installmentCount', 'nextPaymentDate', 'status', 'deliveryNote', 'disputeReason', 'disputeResolution', 'createdAt', 'updatedAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.orderCode, 64) &&
+        isStr(data.escrowCode, 64) &&
+        isStr(data.buyerUid, 128) &&
+        isStr(data.sellerUid, 128) &&
+        isStr(data.productId, 64) &&
+        isNonNegNumber(data.totalPriceKsh) &&
+        isNonNegNumber(data.paidKsh) &&
+        isNonNegNumber(data.remainingKsh) &&
+        isNonNegNumber(data.escrowBalanceKsh) &&
+        data.status in [
+          'CREATED',
+          'PENDING_SHOP_APPROVAL',
+          'SHOP_APPROVED',
+          'TRADE_REJECTED',
+          'ACTIVE',
+          'INSTALLMENT_PAYMENT',
+          'FULLY_PAID',
+          'PAYMENT_COMPLETED',
+          'SELLER_APPROVED',
+          'DELIVERY_PENDING',
+          'GOODS_DELIVERED',
+          'BUYER_CONFIRMED',
+          'WAITING_FOR_SHOP',
+          'WAITING_FOR_CUSTOMER',
+          'RELEASED',
+          'DISPUTED',
+          'UNDER_REVIEW',
+          'RESOLVED',
+          'REFUNDED',
+          'CLOSED'
+        ];
+    }
+
+    function isValidDispute(data) {
+      return data.keys().hasAll(['id', 'disputeCode', 'orderId', 'orderCode', 'escrowCode', 'buyerUid', 'sellerUid', 'escrowAmountKsh', 'reason', 'status', 'messages', 'evidenceUrls']) &&
+        data.keys().hasOnly(['id', 'disputeCode', 'orderId', 'orderCode', 'escrowCode', 'buyerUid', 'buyerName', 'sellerUid', 'shopName', 'productSnapshot', 'paymentHistory', 'escrowAmountKsh', 'reason', 'status', 'messages', 'evidenceUrls', 'resolutionNote', 'createdAt', 'updatedAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.disputeCode, 64) &&
+        isStr(data.orderId, 64) &&
+        isStr(data.orderCode, 64) &&
+        isStr(data.escrowCode, 64) &&
+        isStr(data.buyerUid, 128) &&
+        isStr(data.sellerUid, 128) &&
+        isNonNegNumber(data.escrowAmountKsh) &&
+        isStr(data.reason, 500) &&
+        data.status in ['Open', 'Under Review', 'Waiting for Shop Owner', 'Waiting for Customer', 'Resolved', 'Refunded', 'Closed'] &&
+        data.messages is list &&
+        data.messages.size() <= 100 &&
+        data.evidenceUrls is list &&
+        data.evidenceUrls.size() <= 20;
+    }
+
+    function isValidEscrowProvider(data) {
+      return data.keys().hasAll(['uid', 'userId', 'businessName', 'status', 'registrationFeeKsh', 'totalCollateralKsh', 'availableCollateralKsh', 'lockedCollateralKsh']) &&
+        data.keys().hasOnly(['uid', 'userId', 'businessName', 'status', 'registrationFeeKsh', 'totalCollateralKsh', 'availableCollateralKsh', 'lockedCollateralKsh', 'platformContributedKsh', 'discountedPurchasedKsh', 'totalVolumeKsh', 'rating', 'registeredAt', 'updatedAt']) &&
+        isStr(data.uid, 128) &&
+        isStr(data.userId, 64) &&
+        isStr(data.businessName, 120) &&
+        data.status in ['PENDING_APPROVAL', 'ACTIVE', 'REJECTED', 'SUSPENDED'] &&
+        isNonNegNumber(data.registrationFeeKsh) &&
+        isNonNegNumber(data.totalCollateralKsh) &&
+        isNonNegNumber(data.availableCollateralKsh) &&
+        isNonNegNumber(data.lockedCollateralKsh);
+    }
+
+    function isValidEscrowFund(data) {
+      return data.keys().hasAll(['id', 'providerUid', 'providerName', 'name', 'depositRatePercent', 'withdrawalRatePercent', 'minAmountKsh', 'maxAmountKsh', 'status']) &&
+        data.keys().hasOnly(['id', 'providerUid', 'providerName', 'name', 'description', 'depositRatePercent', 'withdrawalRatePercent', 'minAmountKsh', 'maxAmountKsh', 'floatlinkMasked', 'totalDepositedKsh', 'totalWithdrawnKsh', 'status', 'createdAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.providerUid, 128) &&
+        isStr(data.providerName, 120) &&
+        isStr(data.name, 120) &&
+        isNonNegNumber(data.depositRatePercent) &&
+        isNonNegNumber(data.withdrawalRatePercent) &&
+        isNonNegNumber(data.minAmountKsh) &&
+        isNonNegNumber(data.maxAmountKsh) &&
+        data.status in ['ACTIVE', 'PAUSED', 'CLOSED'];
+    }
+
+    function isValidEscrowTransaction(data) {
+      return data.keys().hasAll(['id', 'escrowCode', 'fundId', 'providerUid', 'userUid', 'type', 'grossAmountKsh', 'netKsh', 'userConfirmed', 'providerConfirmed', 'status']) &&
+        data.keys().hasOnly(['id', 'escrowCode', 'fundId', 'fundName', 'providerUid', 'providerName', 'userUid', 'userName', 'shopId', 'shopName', 'customerWalletBalanceKsh', 'collateralReservedKsh', 'depositProofUrl', 'infoRequestedNote', 'rejectionReason', 'approvalHistory', 'type', 'grossAmountKsh', 'ratePercent', 'netKsh', 'floatlinkReference', 'userConfirmed', 'providerConfirmed', 'status', 'disputeReason', 'resolutionNote', 'createdAt', 'updatedAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.escrowCode, 64) &&
+        isStr(data.fundId, 64) &&
+        isStr(data.providerUid, 128) &&
+        isStr(data.userUid, 128) &&
+        data.type in ['DEPOSIT', 'WITHDRAWAL'] &&
+        isNonNegNumber(data.grossAmountKsh) &&
+        isNonNegNumber(data.netKsh) &&
+        data.userConfirmed is bool &&
+        data.providerConfirmed is bool &&
+        data.status in [
+          'PENDING',
+          'PENDING_PROVIDER',
+          'PROVIDER_APPROVED',
+          'INFO_REQUESTED',
+          'PARTIAL_CONFIRMED',
+          'COMPLETED',
+          'CANCELLED',
+          'REJECTED',
+          'DISPUTED',
+          'RESOLVED'
+        ];
+    }
+
+    function isValidEscrowParticipant(data) {
+      return data.keys().hasAll(['id', 'fundId', 'userUid', 'escrowTxId']) &&
+        data.keys().hasOnly(['id', 'fundId', 'userUid', 'escrowTxId', 'createdAt']) &&
+        isStr(data.id, 128) &&
+        isStr(data.fundId, 64) &&
+        isStr(data.userUid, 128) &&
+        isStr(data.escrowTxId, 64);
+    }
+
+    function isValidFloatlinkSecret(data) {
+      return data.keys().hasAll(['id', 'ownerUid', 'floatlinkAccount', 'floatlinkAccountName']) &&
+        data.keys().hasOnly(['id', 'ownerUid', 'counterpartyUid', 'fundId', 'escrowTxId', 'floatlinkAccount', 'floatlinkAccountName', 'instructions']) &&
+        isStr(data.id, 64) &&
+        isStr(data.ownerUid, 128) &&
+        isStr(data.floatlinkAccount, 160) &&
+        isStr(data.floatlinkAccountName, 120) &&
+        isOptStr(data, 'counterpartyUid', 128) &&
+        isOptStr(data, 'fundId', 64) &&
+        isOptStr(data, 'escrowTxId', 64) &&
+        isOptStr(data, 'instructions', 400);
+    }
+
+    function isValidCollateralHistory(data) {
+      return data.keys().hasAll(['id', 'providerUid', 'kind', 'totalCollateralDeltaKsh', 'providerPaidKsh', 'platformContributionKsh', 'txCode']) &&
+        data.keys().hasOnly(['id', 'providerUid', 'kind', 'totalCollateralDeltaKsh', 'providerPaidKsh', 'platformContributionKsh', 'txCode', 'createdAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.providerUid, 128) &&
+        data.kind in ['INITIAL_COLLATERAL', 'STANDARD_90_10_TOPUP', 'DISCOUNTED_PURCHASE', 'REDUCTION', 'REFUND'] &&
+        isStr(data.txCode, 64);
+    }
+
+    function isValidLedgerTransaction(data) {
+      return data.keys().hasAll(['id', 'txCode', 'type', 'senderLabel', 'receiverLabel', 'amountKsh', 'feeKsh', 'currency', 'status']) &&
+        data.keys().hasOnly(['id', 'txCode', 'type', 'senderUid', 'senderLabel', 'receiverUid', 'receiverLabel', 'amountKsh', 'feeKsh', 'currency', 'status', 'reference', 'orderId', 'escrowId', 'createdAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.txCode, 64) &&
+        data.type in ['MARKETPLACE_PURCHASE', 'INSTALLMENT_PAYMENT', 'WALLET_TRANSFER', 'ESCROW_DEPOSIT', 'ESCROW_WITHDRAWAL', 'ESCROW_RELEASE', 'REFUND', 'TREASURY_REVENUE', 'PROVIDER_REGISTRATION', 'COLLATERAL_PURCHASE', 'DISPUTE_SETTLEMENT', 'WALLET_TOPUP'] &&
+        isStr(data.senderLabel, 120) &&
+        isStr(data.receiverLabel, 120) &&
+        isNonNegNumber(data.amountKsh) &&
+        isNonNegNumber(data.feeKsh) &&
+        data.currency == 'KSH' &&
+        data.status in ['COMPLETED', 'PENDING', 'FROZEN', 'DISPUTED', 'REFUNDED'];
+    }
+
+    function isValidMonetaryState(data) {
+      return data.keys().hasAll(['capLimitKsh', 'totalInPlatformKsh', 'totalInWalletsKsh', 'totalMarketplaceEscrowKsh', 'totalProviderCollateralKsh', 'totalTreasuryKsh']) &&
+        data.keys().hasOnly(['capLimitKsh', 'totalInPlatformKsh', 'totalInWalletsKsh', 'totalMarketplaceEscrowKsh', 'totalProviderCollateralKsh', 'totalTreasuryKsh', 'marketplaceFeeRevenueKsh', 'providerRegRevenueKsh', 'platformIncentivesUsedKsh', 'updatedAt']) &&
+        data.capLimitKsh == 1000000000000 &&
+        isNonNegNumber(data.totalInPlatformKsh) &&
+        data.totalInPlatformKsh <= 1000000000000 &&
+        isNonNegNumber(data.totalInWalletsKsh) &&
+        isNonNegNumber(data.totalMarketplaceEscrowKsh) &&
+        isNonNegNumber(data.totalProviderCollateralKsh) &&
+        isNonNegNumber(data.totalTreasuryKsh);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'actorUid', 'action', 'targetType', 'targetId', 'summary']) &&
+        data.keys().hasOnly(['id', 'actorUid', 'actorLabel', 'action', 'targetType', 'targetId', 'summary', 'previousStatus', 'newStatus', 'device', 'ip', 'orderId', 'escrowId', 'txCode', 'createdAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.actorUid, 128) &&
+        isStr(data.action, 80) &&
+        isStr(data.targetType, 40) &&
+        isStr(data.targetId, 64) &&
+        isStr(data.summary, 400);
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'recipientUid', 'title', 'body', 'read']) &&
+        data.keys().hasOnly(['id', 'recipientUid', 'title', 'body', 'category', 'read', 'createdAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.recipientUid, 128) &&
+        isStr(data.title, 120) &&
+        isStr(data.body, 400) &&
+        data.read is bool;
+    }
+
+    function isValidReview(data) {
+      return data.keys().hasAll(['id', 'productId', 'shopId', 'authorUid', 'rating', 'comment']) &&
+        data.keys().hasOnly(['id', 'productId', 'shopId', 'authorUid', 'authorName', 'rating', 'comment', 'createdAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.productId, 64) &&
+        isStr(data.shopId, 64) &&
+        isStr(data.authorUid, 128) &&
+        (data.rating is int || data.rating is float) &&
+        data.rating >= 1 && data.rating <= 5 &&
+        isStr(data.comment, 600);
+    }
+
+    function isValidWishlist(data) {
+      return data.keys().hasAll(['id', 'uid', 'productId']) &&
+        data.keys().hasOnly(['id', 'uid', 'productId', 'createdAt']) &&
+        isStr(data.id, 128) &&
+        isStr(data.uid, 128) &&
+        isStr(data.productId, 64);
+    }
+
+    // --- Collection Rules ---
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && isSignedIn() && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /test/{docId} {
+      allow get: if true;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isVerified() && isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().role == 'buyer' &&
+        incoming().status == 'ACTIVE';
+      allow update: if isValidId(userId) && isVerified() && isValidUserProfile(incoming()) && (
+        isAdmin() ||
+        (isOwner(userId) &&
+          incoming().uid == existing().uid &&
+          incoming().userId == existing().userId &&
+          incoming().walletId == existing().walletId &&
+          incoming().role == existing().role &&
+          incoming().status == existing().status &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'county', 'town', 'avatarUrl', 'isSeller', 'isProvider', 'twoFactorEnabled', 'updatedAt']))
+      );
+      allow delete: if false;
+    }
+
+    match /userDirectory/{lookupId} {
+      allow get: if isValidId(lookupId) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isValidId(lookupId) && isVerified() &&
+        isValidUserDirectory(incoming()) && incoming().uid == request.auth.uid;
+      allow update: if isValidId(lookupId) && isVerified() && isValidUserDirectory(incoming()) &&
+        (isOwner(existing().uid) || isAdmin()) && incoming().uid == existing().uid;
+      allow delete: if false;
+    }
+
+    match /wallets/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isVerified() && isOwner(userId) &&
+        isValidWallet(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().availableKsh == 0 &&
+        incoming().lockedKsh == 0 &&
+        incoming().escrowKsh == 0 &&
+        incoming().pendingKsh == 0;
+      allow update: if isValidId(userId) && isVerified() && isValidWallet(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().walletId == existing().walletId &&
+        incoming().userId == existing().userId && (
+          isAdmin() ||
+          isOwner(userId) ||
+          (incoming().availableKsh >= existing().availableKsh &&
+           incoming().lockedKsh == existing().lockedKsh &&
+           incoming().pendingKsh == existing().pendingKsh &&
+           (incoming().escrowKsh == existing().escrowKsh ||
+            (incoming().escrowKsh < existing().escrowKsh &&
+             (incoming().availableKsh + incoming().escrowKsh) == (existing().availableKsh + existing().escrowKsh))))
+        );
+      allow delete: if false;
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if resource.data.active == true;
+      allow create, update: if isValidId(categoryId) && isAdmin() && isValidCategory(incoming());
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    match /shops/{shopId} {
+      allow get: if isValidId(shopId);
+      allow list: if resource.data.status == 'ACTIVE';
+      allow create: if isValidId(shopId) && isVerified() && isValidShop(incoming()) &&
+        incoming().ownerUid == request.auth.uid && incoming().status == 'ACTIVE';
+      allow update: if isValidId(shopId) && isVerified() && isValidShop(incoming()) &&
+        incoming().ownerUid == existing().ownerUid && (
+          isAdmin() ||
+          (isOwner(existing().ownerUid) && existing().status == 'ACTIVE' &&
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'county', 'town', 'address', 'phone', 'email', 'businessHours', 'logoUrl', 'bannerUrl', 'rating', 'reviewCount']))
+        );
+      allow delete: if isValidId(shopId) && isAdmin();
+    }
+
+    match /products/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if resource.data.status in ['ACTIVE', 'OUT_OF_STOCK'] ||
+        (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isValidId(productId) && isVerified() && isValidProduct(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/shops/$(incoming().shopId)) &&
+        get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.ownerUid == request.auth.uid;
+      allow update: if isValidId(productId) && isVerified() && isValidProduct(incoming()) &&
+        incoming().ownerUid == existing().ownerUid && (
+          isAdmin() ||
+          (isOwner(existing().ownerUid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'priceKsh', 'category', 'subcategory', 'brand', 'model', 'condition', 'quantity', 'sku', 'warranty', 'deliveryInfo', 'deliveryFeeKsh', 'deliveryRegions', 'images', 'featured', 'trending', 'lipaPolePoleEnabled', 'minDepositPercent', 'installmentTermsSummary', 'status'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'rating', 'reviewCount', 'status']) &&
+            incoming().quantity <= existing().quantity &&
+            incoming().status in ['ACTIVE', 'OUT_OF_STOCK'])
+        );
+      allow delete: if isValidId(productId) && isVerified() && (isOwner(existing().ownerUid) || isAdmin());
+    }
+
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && isSignedIn() && (
+        isOwner(existing().buyerUid) || isOwner(existing().sellerUid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.buyerUid == request.auth.uid ||
+        resource.data.sellerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(orderId) && isVerified() && isValidOrder(incoming()) &&
+        incoming().buyerUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/products/$(incoming().productId));
+      allow update: if isValidId(orderId) && isVerified() && isValidOrder(incoming()) &&
+        incoming().buyerUid == existing().buyerUid &&
+        incoming().sellerUid == existing().sellerUid && (
+          isAdmin() ||
+          (!(existing().status in ['RELEASED', 'RESOLVED', 'REFUNDED', 'TRADE_REJECTED']) && (
+            (isOwner(existing().buyerUid) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['paidKsh', 'remainingKsh', 'escrowBalanceKsh', 'installmentCount', 'nextPaymentDate', 'status', 'paymentHistory', 'approvalHistory', 'disputeReason', 'disputeId', 'updatedAt']) &&
+              (incoming().status != 'RELEASED' || existing().status in ['GOODS_DELIVERED', 'BUYER_CONFIRMED']) &&
+              !(incoming().status in ['RESOLVED', 'REFUNDED', 'TRADE_REJECTED']) &&
+              (incoming().status != 'PAYMENT_COMPLETED' || incoming().remainingKsh == 0)) ||
+            (isOwner(existing().sellerUid) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['escrowBalanceKsh', 'status', 'shopValidatedAvailable', 'approvalHistory', 'deliveryNote', 'disputeReason', 'disputeId', 'updatedAt']) &&
+              !(incoming().status in ['RELEASED', 'RESOLVED', 'REFUNDED']))
+          ))
+        );
+      allow delete: if false;
+    }
+
+    match /disputes/{disputeId} {
+      allow get: if isValidId(disputeId) && isSignedIn() && (
+        isOwner(existing().buyerUid) || isOwner(existing().sellerUid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.buyerUid == request.auth.uid ||
+        resource.data.sellerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(disputeId) && isVerified() && isValidDispute(incoming()) && (
+        incoming().buyerUid == request.auth.uid ||
+        incoming().sellerUid == request.auth.uid
+      );
+      allow update: if isValidId(disputeId) && isVerified() && isValidDispute(incoming()) &&
+        incoming().buyerUid == existing().buyerUid &&
+        incoming().sellerUid == existing().sellerUid && (
+          isAdmin() ||
+          ((isOwner(existing().buyerUid) || isOwner(existing().sellerUid)) &&
+            !(existing().status in ['Resolved', 'Refunded', 'Closed']) &&
+            !(incoming().status in ['Resolved', 'Refunded', 'Closed']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['messages', 'evidenceUrls', 'status', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /escrowProviders/{providerId} {
+      allow get: if isValidId(providerId) && isSignedIn() && (
+        isOwner(providerId) || isAdmin() || existing().status == 'ACTIVE'
+      );
+      allow list: if isSignedIn() && (
+        resource.data.status == 'ACTIVE' ||
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(providerId) && isVerified() && isOwner(providerId) &&
+        isValidEscrowProvider(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().status == 'PENDING_APPROVAL' &&
+        incoming().registrationFeeKsh == 5000 &&
+        incoming().totalCollateralKsh == 5000 &&
+        incoming().availableCollateralKsh == 5000 &&
+        incoming().lockedCollateralKsh == 0;
+      allow update: if isValidId(providerId) && isVerified() && isValidEscrowProvider(incoming()) &&
+        incoming().uid == existing().uid && (
+          isAdmin() ||
+          (isOwner(providerId) && existing().status == 'ACTIVE' && incoming().status == 'ACTIVE' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'totalCollateralKsh', 'availableCollateralKsh', 'lockedCollateralKsh', 'platformContributedKsh', 'discountedPurchasedKsh', 'totalVolumeKsh', 'updatedAt'])) ||
+          (existing().status == 'ACTIVE' && incoming().status == 'ACTIVE' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['totalCollateralKsh', 'availableCollateralKsh', 'lockedCollateralKsh', 'totalVolumeKsh', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /escrowFunds/{fundId} {
+      allow get: if isValidId(fundId);
+      allow list: if resource.data.status in ['ACTIVE', 'PAUSED'];
+      allow create: if isValidId(fundId) && isVerified() && isValidEscrowFund(incoming()) &&
+        incoming().providerUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/escrowProviders/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/escrowProviders/$(request.auth.uid)).data.status == 'ACTIVE';
+      allow update: if isValidId(fundId) && isVerified() && isValidEscrowFund(incoming()) &&
+        incoming().providerUid == existing().providerUid && (
+          isAdmin() ||
+          isOwner(existing().providerUid) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['totalDepositedKsh', 'totalWithdrawnKsh'])
+        );
+      allow delete: if false;
+    }
+
+    match /escrowTransactions/{escrowTxId} {
+      allow get: if isValidId(escrowTxId) && isSignedIn() && (
+        isOwner(existing().userUid) || isOwner(existing().providerUid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.userUid == request.auth.uid ||
+        resource.data.providerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(escrowTxId) && isVerified() && isValidEscrowTransaction(incoming()) &&
+        incoming().userUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/escrowFunds/$(incoming().fundId));
+      allow update: if isValidId(escrowTxId) && isVerified() && isValidEscrowTransaction(incoming()) &&
+        incoming().userUid == existing().userUid &&
+        incoming().providerUid == existing().providerUid && (
+          isAdmin() ||
+          (!(existing().status in ['COMPLETED', 'RESOLVED', 'DISPUTED', 'CANCELLED', 'REJECTED']) && (
+            (isOwner(existing().userUid) &&
+              incoming().providerConfirmed == existing().providerConfirmed &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['userConfirmed', 'floatlinkReference', 'depositProofUrl', 'status', 'disputeReason', 'approvalHistory', 'updatedAt']) &&
+              (incoming().status != 'COMPLETED' || (incoming().userConfirmed == true && existing().providerConfirmed == true))) ||
+            (isOwner(existing().providerUid) &&
+              incoming().userConfirmed == existing().userConfirmed &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['providerConfirmed', 'status', 'infoRequestedNote', 'rejectionReason', 'disputeReason', 'approvalHistory', 'updatedAt']) &&
+              (incoming().status != 'COMPLETED' || (existing().userConfirmed == true && incoming().providerConfirmed == true)))
+          ))
+        );
+      allow delete: if false;
+    }
+
+    match /escrowParticipants/{participantId} {
+      allow get: if isValidId(participantId) && isSignedIn() && isOwner(existing().userUid);
+      allow list: if isSignedIn() && resource.data.userUid == request.auth.uid;
+      allow create: if isValidId(participantId) && isVerified() && isValidEscrowParticipant(incoming()) &&
+        incoming().userUid == request.auth.uid &&
+        participantId == incoming().fundId + '_' + request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /floatlinkSecrets/{secretId} {
+      allow get: if isValidId(secretId) && isSignedIn() && (
+        isOwner(existing().ownerUid) ||
+        ('counterpartyUid' in existing() && isOwner(existing().counterpartyUid)) ||
+        ('fundId' in existing() && exists(/databases/$(database)/documents/escrowParticipants/$(existing().fundId + '_' + request.auth.uid))) ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.counterpartyUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(secretId) && isVerified() && isValidFloatlinkSecret(incoming()) &&
+        (incoming().ownerUid == request.auth.uid || incoming().counterpartyUid == request.auth.uid || isAdmin());
+      allow update: if isValidId(secretId) && isVerified() && isValidFloatlinkSecret(incoming()) &&
+        (isOwner(existing().ownerUid) || isAdmin());
+      allow delete: if false;
+    }
+
+    match /collateralHistory/{historyId} {
+      allow get: if isValidId(historyId) && isSignedIn() && (
+        isOwner(existing().providerUid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.providerUid == request.auth.uid || isAdmin()
+      );
+      allow create: if isValidId(historyId) && isVerified() && isValidCollateralHistory(incoming()) &&
+        (incoming().providerUid == request.auth.uid || isAdmin());
+      allow update, delete: if false;
+    }
+
+    match /ledgerTransactions/{txId} {
+      allow get: if isValidId(txId) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.currency == 'KSH';
+      allow create: if isValidId(txId) && isVerified() && isValidLedgerTransaction(incoming());
+      allow update: if isValidId(txId) && isAdmin() && isValidLedgerTransaction(incoming());
+      allow delete: if false;
+    }
+
+    match /platformMonetaryState/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if resource.data.capLimitKsh == 1000000000000;
+      allow create, update: if isValidId(docId) && isVerified() && isValidMonetaryState(incoming());
+      allow delete: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isVerified() && isValidAuditLog(incoming()) &&
+        incoming().actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (
+        isOwner(existing().recipientUid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.recipientUid == request.auth.uid || isAdmin()
+      );
+      allow create: if isValidId(notificationId) && isVerified() && isValidNotification(incoming());
+      allow update: if isValidId(notificationId) && isVerified() && isValidNotification(incoming()) &&
+        isOwner(existing().recipientUid) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isValidId(notificationId) && isOwner(existing().recipientUid);
+    }
+
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId);
+      allow list: if resource.data.rating >= 1;
+      allow create: if isValidId(reviewId) && isVerified() && isValidReview(incoming()) &&
+        incoming().authorUid == request.auth.uid;
+      allow update, delete: if isValidId(reviewId) && (isOwner(existing().authorUid) || isAdmin());
+    }
+
+    match /wishlists/{wishlistId} {
+      allow get: if isValidId(wishlistId) && isSignedIn() && isOwner(existing().uid);
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isValidId(wishlistId) && isVerified() && isValidWishlist(incoming()) &&
+        incoming().uid == request.auth.uid;
+      allow delete: if isValidId(wishlistId) && isOwner(existing().uid);
+    }
+  }
+}

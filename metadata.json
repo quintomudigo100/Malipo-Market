@@ -1,0 +1,6 @@
+{
+  "name": "Malipo Market",
+  "description": "Lipa Pole Pole. Shop with Confidence. Centralized Kenyan e-commerce marketplace with installment escrow, FloatLink fund providers, and KSH ledger.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

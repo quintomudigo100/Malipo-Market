@@ -1,0 +1,578 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile containing PII, role flags, and internal identifiers.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 64 },
+        "walletId": { "type": "string", "maxLength": 64 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "county": { "type": "string", "maxLength": 64 },
+        "town": { "type": "string", "maxLength": 64 },
+        "avatarUrl": { "type": "string", "maxLength": 512 },
+        "role": { "type": "string", "enum": ["buyer", "seller", "provider", "admin"], "maxLength": 24 },
+        "isSeller": { "type": "boolean" },
+        "isProvider": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"], "maxLength": 24 },
+        "twoFactorEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "userId", "walletId", "fullName", "email", "role", "isSeller", "isProvider", "status"]
+    },
+    "UserDirectory": {
+      "title": "UserDirectory",
+      "description": "Non-PII public lookup record for internal KSH wallet transfers and seller/provider verification.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 64 },
+        "walletId": { "type": "string", "maxLength": 64 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "emailLower": { "type": "string", "maxLength": 160 },
+        "isSeller": { "type": "boolean" },
+        "isProvider": { "type": "boolean" }
+      },
+      "required": ["uid", "userId", "walletId", "displayName"]
+    },
+    "Wallet": {
+      "title": "Wallet",
+      "description": "Centralized KSH wallet account tracking available, locked, escrow, and pending balances. Always initialized at 0.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "walletId": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 64 },
+        "currency": { "type": "string", "enum": ["KSH"], "maxLength": 8 },
+        "availableKsh": { "type": "number" },
+        "lockedKsh": { "type": "number" },
+        "escrowKsh": { "type": "number" },
+        "pendingKsh": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "walletId", "userId", "currency", "availableKsh", "lockedKsh", "escrowKsh", "pendingKsh"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Admin-manageable marketplace category and subcategory list.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 80 },
+        "slug": { "type": "string", "maxLength": 80 },
+        "subcategories": { "type": "array" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "name", "slug", "subcategories", "active"]
+    },
+    "Shop": {
+      "title": "Shop",
+      "description": "Physical Kenyan merchant shop registered on Malipo Market.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "name": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "county": { "type": "string", "maxLength": 64 },
+        "town": { "type": "string", "maxLength": 64 },
+        "address": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "businessHours": { "type": "string", "maxLength": 120 },
+        "logoUrl": { "type": "string", "maxLength": 512 },
+        "bannerUrl": { "type": "string", "maxLength": 512 },
+        "rating": { "type": "number" },
+        "reviewCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"], "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "county", "town", "address", "status"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Physical product or service listed by a Kenyan shop with KSH pricing and Lipa Pole Pole support.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "shopId": { "type": "string", "maxLength": 64 },
+        "shopName": { "type": "string", "maxLength": 120 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 3000 },
+        "priceKsh": { "type": "number" },
+        "category": { "type": "string", "maxLength": 80 },
+        "subcategory": { "type": "string", "maxLength": 80 },
+        "brand": { "type": "string", "maxLength": 80 },
+        "model": { "type": "string", "maxLength": 80 },
+        "condition": { "type": "string", "enum": ["New", "Refurbished", "Used"], "maxLength": 32 },
+        "quantity": { "type": "number" },
+        "sku": { "type": "string", "maxLength": 64 },
+        "warranty": { "type": "string", "maxLength": 160 },
+        "deliveryInfo": { "type": "string", "maxLength": 300 },
+        "deliveryFeeKsh": { "type": "number" },
+        "deliveryRegions": { "type": "array" },
+        "county": { "type": "string", "maxLength": 64 },
+        "town": { "type": "string", "maxLength": 64 },
+        "images": { "type": "array" },
+        "featured": { "type": "boolean" },
+        "trending": { "type": "boolean" },
+        "lipaPolePoleEnabled": { "type": "boolean" },
+        "minDepositPercent": { "type": "number" },
+        "installmentTermsSummary": { "type": "string", "maxLength": 240 },
+        "rating": { "type": "number" },
+        "reviewCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["ACTIVE", "OUT_OF_STOCK", "SUSPENDED", "REMOVED"], "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "shopId", "ownerUid", "name", "priceKsh", "category", "quantity", "status"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Marketplace purchase and Lipa Pole Pole installment order with immutable productSnapshot and two-party escrow approval.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "orderCode": { "type": "string", "maxLength": 64 },
+        "escrowCode": { "type": "string", "maxLength": 64 },
+        "buyerUid": { "type": "string", "maxLength": 128 },
+        "buyerName": { "type": "string", "maxLength": 120 },
+        "sellerUid": { "type": "string", "maxLength": 128 },
+        "shopId": { "type": "string", "maxLength": 64 },
+        "shopName": { "type": "string", "maxLength": 120 },
+        "productId": { "type": "string", "maxLength": 64 },
+        "productName": { "type": "string", "maxLength": 160 },
+        "productImage": { "type": "string", "maxLength": 512 },
+        "productSnapshot": { "type": "object" },
+        "paymentHistory": { "type": "array" },
+        "approvalHistory": { "type": "array" },
+        "shopValidatedAvailable": { "type": "boolean" },
+        "disputeId": { "type": "string", "maxLength": 64 },
+        "purchaseMode": { "type": "string", "enum": ["LIPA_POLE_POLE", "BUY_NOW"], "maxLength": 24 },
+        "totalPriceKsh": { "type": "number" },
+        "initialDepositKsh": { "type": "number" },
+        "installmentAmountKsh": { "type": "number" },
+        "frequency": { "type": "string", "enum": ["daily", "weekly", "biweekly", "monthly", "custom"], "maxLength": 24 },
+        "paidKsh": { "type": "number" },
+        "remainingKsh": { "type": "number" },
+        "escrowBalanceKsh": { "type": "number" },
+        "installmentCount": { "type": "number" },
+        "nextPaymentDate": { "type": "string", "maxLength": 40 },
+        "status": {
+          "type": "string",
+          "enum": [
+            "CREATED",
+            "PENDING_SHOP_APPROVAL",
+            "SHOP_APPROVED",
+            "TRADE_REJECTED",
+            "ACTIVE",
+            "INSTALLMENT_PAYMENT",
+            "FULLY_PAID",
+            "PAYMENT_COMPLETED",
+            "SELLER_APPROVED",
+            "DELIVERY_PENDING",
+            "GOODS_DELIVERED",
+            "BUYER_CONFIRMED",
+            "WAITING_FOR_SHOP",
+            "WAITING_FOR_CUSTOMER",
+            "RELEASED",
+            "DISPUTED",
+            "UNDER_REVIEW",
+            "RESOLVED",
+            "REFUNDED",
+            "CLOSED"
+          ],
+          "maxLength": 32
+        },
+        "deliveryNote": { "type": "string", "maxLength": 400 },
+        "disputeReason": { "type": "string", "maxLength": 500 },
+        "disputeResolution": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderCode", "escrowCode", "buyerUid", "sellerUid", "productId", "totalPriceKsh", "paidKsh", "remainingKsh", "escrowBalanceKsh", "status"]
+    },
+    "EscrowProvider": {
+      "title": "EscrowProvider",
+      "description": "Escrow (Fund) Provider registration, approval status, and collateral accounting.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 64 },
+        "businessName": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["PENDING_APPROVAL", "ACTIVE", "REJECTED", "SUSPENDED"], "maxLength": 24 },
+        "registrationFeeKsh": { "type": "number" },
+        "totalCollateralKsh": { "type": "number" },
+        "availableCollateralKsh": { "type": "number" },
+        "lockedCollateralKsh": { "type": "number" },
+        "platformContributedKsh": { "type": "number" },
+        "discountedPurchasedKsh": { "type": "number" },
+        "totalVolumeKsh": { "type": "number" },
+        "rating": { "type": "number" },
+        "registeredAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "userId", "businessName", "status", "registrationFeeKsh", "totalCollateralKsh", "availableCollateralKsh", "lockedCollateralKsh"]
+    },
+    "EscrowFund": {
+      "title": "EscrowFund",
+      "description": "Public fund listing operated by an ACTIVE escrow provider with rates and limits (FloatLink details stored separately).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "providerUid": { "type": "string", "maxLength": 128 },
+        "providerName": { "type": "string", "maxLength": 120 },
+        "name": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 600 },
+        "depositRatePercent": { "type": "number" },
+        "withdrawalRatePercent": { "type": "number" },
+        "minAmountKsh": { "type": "number" },
+        "maxAmountKsh": { "type": "number" },
+        "floatlinkMasked": { "type": "string", "maxLength": 80 },
+        "totalDepositedKsh": { "type": "number" },
+        "totalWithdrawnKsh": { "type": "number" },
+        "status": { "type": "string", "enum": ["ACTIVE", "PAUSED", "CLOSED"], "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "providerUid", "providerName", "name", "depositRatePercent", "withdrawalRatePercent", "minAmountKsh", "maxAmountKsh", "status"]
+    },
+    "EscrowTransaction": {
+      "title": "EscrowTransaction",
+      "description": "FloatLink-only escrow Cash In or Cash Out transaction with two-party approval, proof, and approval history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "escrowCode": { "type": "string", "maxLength": 64 },
+        "fundId": { "type": "string", "maxLength": 64 },
+        "fundName": { "type": "string", "maxLength": 120 },
+        "providerUid": { "type": "string", "maxLength": 128 },
+        "providerName": { "type": "string", "maxLength": 120 },
+        "userUid": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "shopId": { "type": "string", "maxLength": 64 },
+        "shopName": { "type": "string", "maxLength": 120 },
+        "customerWalletBalanceKsh": { "type": "number" },
+        "collateralReservedKsh": { "type": "number" },
+        "depositProofUrl": { "type": "string", "maxLength": 1024 },
+        "infoRequestedNote": { "type": "string", "maxLength": 500 },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "approvalHistory": { "type": "array" },
+        "type": { "type": "string", "enum": ["DEPOSIT", "WITHDRAWAL"], "maxLength": 24 },
+        "grossAmountKsh": { "type": "number" },
+        "ratePercent": { "type": "number" },
+        "netKsh": { "type": "number" },
+        "floatlinkReference": { "type": "string", "maxLength": 120 },
+        "userConfirmed": { "type": "boolean" },
+        "providerConfirmed": { "type": "boolean" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "PENDING",
+            "PENDING_PROVIDER",
+            "PROVIDER_APPROVED",
+            "INFO_REQUESTED",
+            "PARTIAL_CONFIRMED",
+            "COMPLETED",
+            "CANCELLED",
+            "REJECTED",
+            "DISPUTED",
+            "RESOLVED"
+          ],
+          "maxLength": 32
+        },
+        "disputeReason": { "type": "string", "maxLength": 500 },
+        "resolutionNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "escrowCode", "fundId", "providerUid", "userUid", "type", "grossAmountKsh", "netKsh", "userConfirmed", "providerConfirmed", "status"]
+    },
+    "DisputeCase": {
+      "title": "DisputeCase",
+      "description": "Structured customer-shop dispute dossier with immutable product snapshot, payment history, chat messages, and evidence uploads.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "disputeCode": { "type": "string", "maxLength": 64 },
+        "orderId": { "type": "string", "maxLength": 64 },
+        "orderCode": { "type": "string", "maxLength": 64 },
+        "escrowCode": { "type": "string", "maxLength": 64 },
+        "buyerUid": { "type": "string", "maxLength": 128 },
+        "buyerName": { "type": "string", "maxLength": 120 },
+        "sellerUid": { "type": "string", "maxLength": 128 },
+        "shopName": { "type": "string", "maxLength": 120 },
+        "productSnapshot": { "type": "object" },
+        "paymentHistory": { "type": "array" },
+        "escrowAmountKsh": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 500 },
+        "status": {
+          "type": "string",
+          "enum": ["Open", "Under Review", "Waiting for Shop Owner", "Waiting for Customer", "Resolved", "Refunded", "Closed"],
+          "maxLength": 32
+        },
+        "messages": { "type": "array" },
+        "evidenceUrls": { "type": "array" },
+        "resolutionNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "disputeCode", "orderId", "orderCode", "escrowCode", "buyerUid", "sellerUid", "escrowAmountKsh", "reason", "status", "messages", "evidenceUrls"]
+    },
+    "FloatlinkSecret": {
+      "title": "FloatlinkSecret",
+      "description": "Restricted FloatLink account details visible only to authorized transaction participants and admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "counterpartyUid": { "type": "string", "maxLength": 128 },
+        "fundId": { "type": "string", "maxLength": 64 },
+        "escrowTxId": { "type": "string", "maxLength": 64 },
+        "floatlinkAccount": { "type": "string", "maxLength": 160 },
+        "floatlinkAccountName": { "type": "string", "maxLength": 120 },
+        "instructions": { "type": "string", "maxLength": 400 }
+      },
+      "required": ["id", "ownerUid", "floatlinkAccount", "floatlinkAccountName"]
+    },
+    "CollateralHistory": {
+      "title": "CollateralHistory",
+      "description": "Individual record of provider collateral registration, 90/10 top-ups, discounted purchases, and reductions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "providerUid": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["INITIAL_COLLATERAL", "STANDARD_90_10_TOPUP", "DISCOUNTED_PURCHASE", "REDUCTION", "REFUND"], "maxLength": 32 },
+        "totalCollateralDeltaKsh": { "type": "number" },
+        "providerPaidKsh": { "type": "number" },
+        "platformContributionKsh": { "type": "number" },
+        "txCode": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "providerUid", "kind", "totalCollateralDeltaKsh", "providerPaidKsh", "platformContributionKsh", "txCode"]
+    },
+    "LedgerTransaction": {
+      "title": "LedgerTransaction",
+      "description": "Centralized double-entry-style KSH transaction ledger powering Wallet History, Explorer, and Treasury.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "txCode": { "type": "string", "maxLength": 64 },
+        "type": {
+          "type": "string",
+          "enum": [
+            "MARKETPLACE_PURCHASE",
+            "INSTALLMENT_PAYMENT",
+            "WALLET_TRANSFER",
+            "ESCROW_DEPOSIT",
+            "ESCROW_WITHDRAWAL",
+            "ESCROW_RELEASE",
+            "REFUND",
+            "TREASURY_REVENUE",
+            "PROVIDER_REGISTRATION",
+            "COLLATERAL_PURCHASE",
+            "DISPUTE_SETTLEMENT",
+            "WALLET_TOPUP"
+          ],
+          "maxLength": 32
+        },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderLabel": { "type": "string", "maxLength": 120 },
+        "receiverUid": { "type": "string", "maxLength": 128 },
+        "receiverLabel": { "type": "string", "maxLength": 120 },
+        "amountKsh": { "type": "number" },
+        "feeKsh": { "type": "number" },
+        "currency": { "type": "string", "enum": ["KSH"], "maxLength": 8 },
+        "status": { "type": "string", "enum": ["COMPLETED", "PENDING", "FROZEN", "DISPUTED", "REFUNDED"], "maxLength": 24 },
+        "reference": { "type": "string", "maxLength": 160 },
+        "orderId": { "type": "string", "maxLength": 64 },
+        "escrowId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "txCode", "type", "senderLabel", "receiverLabel", "amountKsh", "feeKsh", "currency", "status"]
+    },
+    "PlatformMonetaryState": {
+      "title": "PlatformMonetaryState",
+      "description": "Global centralized KSH monetary accounting against the KSH 1,000,000,000,000 cap.",
+      "type": "object",
+      "properties": {
+        "capLimitKsh": { "type": "number" },
+        "totalInPlatformKsh": { "type": "number" },
+        "totalInWalletsKsh": { "type": "number" },
+        "totalMarketplaceEscrowKsh": { "type": "number" },
+        "totalProviderCollateralKsh": { "type": "number" },
+        "totalTreasuryKsh": { "type": "number" },
+        "marketplaceFeeRevenueKsh": { "type": "number" },
+        "providerRegRevenueKsh": { "type": "number" },
+        "platformIncentivesUsedKsh": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["capLimitKsh", "totalInPlatformKsh", "totalInWalletsKsh", "totalMarketplaceEscrowKsh", "totalProviderCollateralKsh", "totalTreasuryKsh"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable platform audit trail recording user, action, status transition, timestamp, device, IP, order ID, and escrow ID.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorLabel": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetType": { "type": "string", "maxLength": 40 },
+        "targetId": { "type": "string", "maxLength": 64 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "previousStatus": { "type": "string", "maxLength": 48 },
+        "newStatus": { "type": "string", "maxLength": 48 },
+        "device": { "type": "string", "maxLength": 160 },
+        "ip": { "type": "string", "maxLength": 64 },
+        "orderId": { "type": "string", "maxLength": 64 },
+        "escrowId": { "type": "string", "maxLength": 64 },
+        "txCode": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorUid", "action", "targetType", "targetId", "summary"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "Real-time user notification for orders, installments, escrow confirmations, disputes, and wallet activity.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 120 },
+        "body": { "type": "string", "maxLength": 400 },
+        "category": { "type": "string", "maxLength": 40 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipientUid", "title", "body", "read"]
+    },
+    "ReviewItem": {
+      "title": "ReviewItem",
+      "description": "Buyer rating and review for a product or shop.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "productId": { "type": "string", "maxLength": 64 },
+        "shopId": { "type": "string", "maxLength": 64 },
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "productId", "shopId", "authorUid", "rating", "comment"]
+    },
+    "WishlistItem": {
+      "title": "WishlistItem",
+      "description": "Buyer saved product bookmark.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "productId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "productId"]
+    },
+    "EscrowParticipant": {
+      "title": "EscrowParticipant",
+      "description": "Authorized fund participant sentinel unlocking private FloatLink account details.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "fundId": { "type": "string", "maxLength": 64 },
+        "userUid": { "type": "string", "maxLength": 128 },
+        "escrowTxId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "fundId", "userUid", "escrowTxId"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account documents."
+    },
+    "/userDirectory/{userId}": {
+      "schema": { "$ref": "#/entities/UserDirectory" },
+      "description": "Public non-PII transfer and verification directory."
+    },
+    "/wallets/{userId}": {
+      "schema": { "$ref": "#/entities/Wallet" },
+      "description": "Centralized KSH wallet balances per user."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Admin-managed marketplace categories."
+    },
+    "/shops/{shopId}": {
+      "schema": { "$ref": "#/entities/Shop" },
+      "description": "Verified physical merchant storefronts."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Marketplace product catalog."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Orders and Lipa Pole Pole installment escrow records with product snapshots."
+    },
+    "/disputes/{disputeId}": {
+      "schema": { "$ref": "#/entities/DisputeCase" },
+      "description": "Customer and Shop Owner dispute dossiers with message thread and evidence."
+    },
+    "/escrowProviders/{providerId}": {
+      "schema": { "$ref": "#/entities/EscrowProvider" },
+      "description": "Escrow (Fund) Provider accounts and collateral totals."
+    },
+    "/escrowFunds/{fundId}": {
+      "schema": { "$ref": "#/entities/EscrowFund" },
+      "description": "Public escrow fund listings with masked FloatLink summaries."
+    },
+    "/escrowTransactions/{escrowTxId}": {
+      "schema": { "$ref": "#/entities/EscrowTransaction" },
+      "description": "FloatLink escrow Cash In and Cash Out requests with dual approval."
+    },
+    "/escrowParticipants/{participantId}": {
+      "schema": { "$ref": "#/entities/EscrowParticipant" },
+      "description": "Authorized escrow fund participant markers."
+    },
+    "/floatlinkSecrets/{secretId}": {
+      "schema": { "$ref": "#/entities/FloatlinkSecret" },
+      "description": "Private FloatLink account details restricted to participants and admins."
+    },
+    "/collateralHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/CollateralHistory" },
+      "description": "Provider collateral top-up, discount purchase, and reduction log."
+    },
+    "/ledgerTransactions/{txId}": {
+      "schema": { "$ref": "#/entities/LedgerTransaction" },
+      "description": "Centralized KSH transaction ledger for Explorer and Treasury."
+    },
+    "/platformMonetaryState/{docId}": {
+      "schema": { "$ref": "#/entities/PlatformMonetaryState" },
+      "description": "Global platform KSH cap and Treasury totals."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable system audit log entries."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Real-time user notifications."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/ReviewItem" },
+      "description": "Product and shop reviews."
+    },
+    "/wishlists/{wishlistId}": {
+      "schema": { "$ref": "#/entities/WishlistItem" },
+      "description": "Buyer product wishlists."
+    }
+  }
+}
