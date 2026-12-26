@@ -447,7 +447,8 @@
             "PROVIDER_REGISTRATION",
             "COLLATERAL_PURCHASE",
             "DISPUTE_SETTLEMENT",
-            "WALLET_TOPUP"
+            "WALLET_TOPUP",
+            "ADMIN_CAP_FUND"
           ],
           "maxLength": 32
         },
@@ -562,6 +563,28 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "fundId", "userUid", "escrowTxId"]
+    },
+    "CapFundTransfer": {
+      "title": "CapFundTransfer",
+      "description": "Immutable admin-initiated Cap Fund wallet credit record with transaction code, recipient metadata, admin actor, and status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "txCode": { "type": "string", "maxLength": 64 },
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "recipientUserId": { "type": "string", "maxLength": 64 },
+        "recipientName": { "type": "string", "maxLength": 120 },
+        "recipientEmail": { "type": "string", "maxLength": 160 },
+        "recipientPhone": { "type": "string", "maxLength": 40 },
+        "amountKsh": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "adminUid": { "type": "string", "maxLength": 128 },
+        "adminName": { "type": "string", "maxLength": 120 },
+        "adminEmail": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["COMPLETED", "FAILED"], "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "txCode", "recipientUid", "recipientUserId", "recipientName", "amountKsh", "adminUid", "adminName", "status", "createdAt"]
     }
   },
   "firestore": {
@@ -648,6 +671,10 @@
     "/wishlists/{wishlistId}": {
       "schema": { "$ref": "#/entities/WishlistItem" },
       "description": "Buyer product wishlists."
+    },
+    "/capFundTransfers/{transferId}": {
+      "schema": { "$ref": "#/entities/CapFundTransfer" },
+      "description": "Admin Cap Fund wallet credit logs (admin-only read and immutable create)."
     }
   }
 }

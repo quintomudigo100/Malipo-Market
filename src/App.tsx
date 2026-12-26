@@ -38,6 +38,7 @@ import { SellerHubView } from './components/SellerHubView';
 import { ProfileNotificationsView } from './components/ProfileNotificationsView';
 import type {
   AuditLog,
+  CapFundTransfer,
   Category,
   CollateralHistory,
   DisputeCase,
@@ -150,6 +151,7 @@ export default function App() {
   const [ledgerTxs, setLedgerTxs] = useState<LedgerTransaction[]>([]);
   const [monetary, setMonetary] = useState<PlatformMonetaryState | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [capFundTransfers, setCapFundTransfers] = useState<CapFundTransfer[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [wishlist, setWishlist] = useState<WishlistItem[]>([]);
 
@@ -364,6 +366,7 @@ export default function App() {
       setCollateralHistory([]);
       setLedgerTxs([]);
       setAuditLogs([]);
+      setCapFundTransfers([]);
       setNotifications([]);
       setWishlist([]);
       setOwnerShops([]);
@@ -493,6 +496,13 @@ export default function App() {
           query(collection(db, 'auditLogs'), orderBy('createdAt', 'desc'), limit(100)),
           (snap) => setAuditLogs(snap.docs.map((d) => d.data() as AuditLog)),
           (err) => handleFirestoreError(err, OperationType.LIST, 'auditLogs')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'capFundTransfers'), orderBy('createdAt', 'desc'), limit(100)),
+          (snap) => setCapFundTransfers(snap.docs.map((d) => d.data() as CapFundTransfer)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'capFundTransfers')
         )
       );
     } else {
@@ -885,6 +895,7 @@ export default function App() {
               escrowTxs={escrowTxs}
               transactions={ledgerTxs}
               auditLogs={auditLogs}
+              capFundTransfers={isAdmin ? capFundTransfers : []}
               usersCount={allUsers.length || (profile ? 1 : 0)}
               productsCount={
                 (isAdmin ? adminProducts : products).filter((p) => p.status !== 'REMOVED').length

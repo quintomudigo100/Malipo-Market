@@ -67,7 +67,8 @@ export type LedgerTxType =
   | 'PROVIDER_REGISTRATION'
   | 'COLLATERAL_PURCHASE'
   | 'DISPUTE_SETTLEMENT'
-  | 'WALLET_TOPUP';
+  | 'WALLET_TOPUP'
+  | 'ADMIN_CAP_FUND';
 
 export interface UserProfile {
   uid: string;
@@ -509,4 +510,21 @@ export interface WishlistItem {
   uid: string;
   productId: string;
   createdAt?: string;
+}
+
+export interface CapFundTransfer {
+  id: string;
+  txCode: string;
+  recipientUid: string;
+  recipientUserId: string;
+  recipientName: string;
+  recipientEmail?: string;
+  recipientPhone?: string;
+  amountKsh: number;
+  reason?: string;
+  adminUid: string;
+  adminName: string;
+  adminEmail?: string;
+  status: 'COMPLETED' | 'FAILED';
+  createdAt: string;
 }

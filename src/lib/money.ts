@@ -4,6 +4,7 @@ import type { InstallmentFrequency } from '../types/malipo';
 Decimal.set({ precision: 20, rounding: Decimal.ROUND_HALF_UP });
 
 export const PLATFORM_CAP_KSH = new Decimal('1000000000000'); // KSH 1 Trillion
+export const ADMIN_CAP_FUND_MAX_KSH = 2_000_000; // KSH 2,000,000 per transaction limit
 export const MARKETPLACE_FEE_RATE = new Decimal('0.01'); // 1%
 export const PROVIDER_REG_FEE_KSH = new Decimal('5000');
 export const PROVIDER_INIT_COLLATERAL_KSH = new Decimal('5000');

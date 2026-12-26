@@ -372,13 +372,34 @@ service cloud.firestore {
         data.keys().hasOnly(['id', 'txCode', 'type', 'senderUid', 'senderLabel', 'receiverUid', 'receiverLabel', 'amountKsh', 'feeKsh', 'currency', 'status', 'reference', 'orderId', 'escrowId', 'createdAt']) &&
         isStr(data.id, 64) &&
         isStr(data.txCode, 64) &&
-        data.type in ['MARKETPLACE_PURCHASE', 'INSTALLMENT_PAYMENT', 'WALLET_TRANSFER', 'ESCROW_DEPOSIT', 'ESCROW_WITHDRAWAL', 'ESCROW_RELEASE', 'REFUND', 'TREASURY_REVENUE', 'PROVIDER_REGISTRATION', 'COLLATERAL_PURCHASE', 'DISPUTE_SETTLEMENT', 'WALLET_TOPUP'] &&
+        data.type in ['MARKETPLACE_PURCHASE', 'INSTALLMENT_PAYMENT', 'WALLET_TRANSFER', 'ESCROW_DEPOSIT', 'ESCROW_WITHDRAWAL', 'ESCROW_RELEASE', 'REFUND', 'TREASURY_REVENUE', 'PROVIDER_REGISTRATION', 'COLLATERAL_PURCHASE', 'DISPUTE_SETTLEMENT', 'WALLET_TOPUP', 'ADMIN_CAP_FUND'] &&
         isStr(data.senderLabel, 120) &&
         isStr(data.receiverLabel, 120) &&
         isNonNegNumber(data.amountKsh) &&
         isNonNegNumber(data.feeKsh) &&
         data.currency == 'KSH' &&
         data.status in ['COMPLETED', 'PENDING', 'FROZEN', 'DISPUTED', 'REFUNDED'];
+    }
+
+    function isValidCapFundTransfer(data) {
+      return data.keys().hasAll(['id', 'txCode', 'recipientUid', 'recipientUserId', 'recipientName', 'amountKsh', 'adminUid', 'adminName', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'txCode', 'recipientUid', 'recipientUserId', 'recipientName', 'recipientEmail', 'recipientPhone', 'amountKsh', 'reason', 'adminUid', 'adminName', 'adminEmail', 'status', 'createdAt']) &&
+        isStr(data.id, 64) &&
+        isStr(data.txCode, 64) &&
+        isStr(data.recipientUid, 128) &&
+        isStr(data.recipientUserId, 64) &&
+        isStr(data.recipientName, 120) &&
+        isOptStr(data, 'recipientEmail', 160) &&
+        isOptStr(data, 'recipientPhone', 40) &&
+        (data.amountKsh is int || data.amountKsh is float) &&
+        data.amountKsh > 0 &&
+        data.amountKsh <= 2000000 &&
+        isOptStr(data, 'reason', 300) &&
+        isStr(data.adminUid, 128) &&
+        isStr(data.adminName, 120) &&
+        isOptStr(data, 'adminEmail', 160) &&
+        data.status in ['COMPLETED', 'FAILED'] &&
+        isStr(data.createdAt, 64);
     }
 
     function isValidMonetaryState(data) {
@@ -759,9 +780,19 @@ service cloud.firestore {
     match /ledgerTransactions/{txId} {
       allow get: if isValidId(txId) && isSignedIn();
       allow list: if isSignedIn() && resource.data.currency == 'KSH';
-      allow create: if isValidId(txId) && isVerified() && isValidLedgerTransaction(incoming());
+      allow create: if isValidId(txId) && isVerified() && isValidLedgerTransaction(incoming()) &&
+        (incoming().type != 'ADMIN_CAP_FUND' || isAdmin());
       allow update: if isValidId(txId) && isAdmin() && isValidLedgerTransaction(incoming());
       allow delete: if false;
+    }
+
+    match /capFundTransfers/{transferId} {
+      allow get: if isValidId(transferId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(transferId) && isAdmin() && isValidCapFundTransfer(incoming()) &&
+        incoming().adminUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/wallets/$(incoming().recipientUid));
+      allow update, delete: if false;
     }
 
     match /platformMonetaryState/{docId} {
@@ -795,7 +826,7 @@ service cloud.firestore {
 
     match /reviews/{reviewId} {
       allow get: if isValidId(reviewId);
-      allow list: if resource.data.rating >= 1;
+      allow list: if resource.data.rating >= 1 || isAdmin();
       allow create: if isValidId(reviewId) && isVerified() && isValidReview(incoming()) &&
         incoming().authorUid == request.auth.uid;
       allow update, delete: if isValidId(reviewId) && (isOwner(existing().authorUid) || isAdmin());

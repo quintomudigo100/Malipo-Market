@@ -153,3 +153,19 @@ export async function validateCashRequestApi(payload: {
     throw err;
   }
 }
+
+export async function validateAdminCapFundApi(payload: {
+  adminUid: string;
+  recipientUid: string;
+  amountKsh: number;
+  reason?: string;
+}): Promise<void> {
+  try {
+    await apiClient.post('/admin/validate-cap-fund', payload);
+  } catch (err: unknown) {
+    if (axios.isAxiosError(err) && err.response?.data?.error) {
+      throw new Error(String(err.response.data.error));
+    }
+    throw err;
+  }
+}

@@ -165,6 +165,7 @@ export const ExplorerView: React.FC<Props> = ({ transactions, signedIn, onRequir
             <option value="ESCROW_RELEASE">Escrow Release</option>
             <option value="REFUND">Refund</option>
             <option value="TREASURY_REVENUE">Treasury Revenue</option>
+            <option value="ADMIN_CAP_FUND">Admin Cap Fund</option>
             <option value="PROVIDER_REGISTRATION">Provider Registration</option>
             <option value="COLLATERAL_PURCHASE">Collateral Purchase</option>
             <option value="DISPUTE_SETTLEMENT">Dispute Settlement</option>

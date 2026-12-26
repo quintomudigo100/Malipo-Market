@@ -6,6 +6,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   query,
   runTransaction,
   setDoc,
@@ -22,6 +23,7 @@ import {
 import {
   emitRealtimeEvent,
   fetchClientMeta,
+  validateAdminCapFundApi,
   validateCashRequestApi,
   validateProductGuardApi,
   validateProviderApplicationApi,
@@ -29,6 +31,7 @@ import {
 } from './apiClient';
 import { PENDING_DELIVERY_STATUSES, POLEPOLE_LOCK_MESSAGE } from './productProtection';
 import {
+  ADMIN_CAP_FUND_MAX_KSH,
   computeDiscountedCollateral,
   computeFundNetKsh,
   computeMarketplaceSettlement,
@@ -51,6 +54,7 @@ import {
 } from '../data/kenyaCatalog';
 import type {
   ApprovalHistoryEntry,
+  CapFundTransfer,
   DisputeCase,
   DisputeMessage,
   DisputeStatus,
@@ -286,12 +290,12 @@ export async function purgeLegacyDemoProvidersOnce(adminUser: FirebaseUser): Pro
     }
 
     // 2. Delete legacy demo provider profiles ONLY if matching exact demo name and zero real transactions
-    const provSnap = await getDocs(collection(db, 'escrowProviders'));
+    const provSnap = await getDocs(query(collection(db, 'escrowProviders'), limit(100)));
     for (const pDoc of provSnap.docs) {
       const prov = pDoc.data() as EscrowProvider;
       if (!demoNameSet.has((prov.businessName || '').toLowerCase())) continue;
       const txSnap = await getDocs(
-        query(collection(db, 'escrowTransactions'), where('providerUid', '==', prov.uid))
+        query(collection(db, 'escrowTransactions'), where('providerUid', '==', prov.uid), limit(1))
       );
       if (!txSnap.empty) continue; // Preserve if any real transactions exist
 
@@ -302,10 +306,14 @@ export async function purgeLegacyDemoProvidersOnce(adminUser: FirebaseUser): Pro
       deletedProviders += 1;
 
       if (prov.uid === adminUser.uid) {
-        await updateDoc(doc(db, 'users', adminUser.uid), {
-          isProvider: false,
-          updatedAt: nowIso(),
-        });
+        const adminUserRef = doc(db, 'users', adminUser.uid);
+        const adminUserSnap = await getDoc(adminUserRef);
+        if (adminUserSnap.exists() && (adminUserSnap.data() as UserProfile).isProvider) {
+          await updateDoc(adminUserRef, {
+            isProvider: false,
+            updatedAt: nowIso(),
+          });
+        }
       }
     }
 
@@ -405,7 +413,7 @@ export async function purgeLegacyDemoRecordsOnce(adminUser: FirebaseUser): Promi
     // 2. Delete exact legacy demo products and any products still pointing to a demo shopId
     const productsToDelete = new Set<string>(LEGACY_DEMO_PRODUCT_IDS);
     for (const shopId of LEGACY_DEMO_SHOP_IDS) {
-      const pSnap = await getDocs(query(collection(db, 'products'), where('shopId', '==', shopId)));
+      const pSnap = await getDocs(query(collection(db, 'products'), where('shopId', '==', shopId), limit(100)));
       pSnap.forEach((d) => productsToDelete.add(d.id));
     }
 
@@ -419,27 +427,37 @@ export async function purgeLegacyDemoRecordsOnce(adminUser: FirebaseUser): Promi
     }
 
     // 3. Remove reviews attached exclusively to deleted demo shops/products
-    const allReviewsSnap = await getDocs(collection(db, 'reviews'));
-    for (const revDoc of allReviewsSnap.docs) {
-      const data = revDoc.data() as { productId?: string; shopId?: string };
-      if (
-        (data.productId && demoProductIdSet.has(data.productId)) ||
-        (data.shopId && demoShopIdSet.has(data.shopId))
-      ) {
-        await deleteDoc(revDoc.ref);
+    const reviewDocsToDelete = new Map<string, ReturnType<typeof doc>>();
+    const allReviewsByProduct = await getDocs(
+      query(collection(db, 'reviews'), where('productId', 'in', [...LEGACY_DEMO_PRODUCT_IDS]), limit(100))
+    );
+    allReviewsByProduct.forEach((d) => reviewDocsToDelete.set(d.id, d.ref));
+
+    const allReviewsByShop = await getDocs(
+      query(collection(db, 'reviews'), where('shopId', 'in', [...LEGACY_DEMO_SHOP_IDS]), limit(100))
+    );
+    allReviewsByShop.forEach((d) => reviewDocsToDelete.set(d.id, d.ref));
+
+    for (const [revId, revRef] of reviewDocsToDelete.entries()) {
+      if (revId && (demoProductIdSet.size > 0 || demoShopIdSet.size > 0)) {
+        await deleteDoc(revRef);
         deletedReviews += 1;
       }
     }
 
-    // 4. Reset admin isSeller flag ONLY if admin has no genuine shop remaining
+    // 4. Reset admin isSeller flag ONLY if admin has no genuine shop remaining and isSeller is true
     const adminShopsSnap = await getDocs(
-      query(collection(db, 'shops'), where('ownerUid', '==', adminUser.uid))
+      query(collection(db, 'shops'), where('ownerUid', '==', adminUser.uid), limit(5))
     );
     if (adminShopsSnap.empty) {
-      await updateDoc(doc(db, 'users', adminUser.uid), {
-        isSeller: false,
-        updatedAt: nowIso(),
-      });
+      const adminUserRef = doc(db, 'users', adminUser.uid);
+      const adminUserSnap = await getDoc(adminUserRef);
+      if (adminUserSnap.exists() && (adminUserSnap.data() as UserProfile).isSeller) {
+        await updateDoc(adminUserRef, {
+          isSeller: false,
+          updatedAt: nowIso(),
+        });
+      }
     }
 
     const meta = await fetchClientMeta();
@@ -4991,5 +5009,159 @@ export async function toggleWishlistItem(uid: string, productId: string, exists:
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `wishlists/${id}`);
+  }
+}
+
+export async function adminSendCapFund(params: {
+  adminUid: string;
+  adminName: string;
+  adminEmail: string;
+  recipientUid: string;
+  amountKsh: number;
+  reason?: string;
+}): Promise<{ txCode: string; transfer: CapFundTransfer }> {
+  const { adminUid, adminName, adminEmail, recipientUid, amountKsh, reason } = params;
+  const cleanAmount = Number(amountKsh);
+  if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+    throw new Error('Transfer amount must be greater than KSH 0.');
+  }
+  if (cleanAmount > ADMIN_CAP_FUND_MAX_KSH) {
+    throw new Error(`Maximum Cap Fund transfer per transaction is KSH ${ADMIN_CAP_FUND_MAX_KSH.toLocaleString()}.`);
+  }
+
+  const cleanReason = (reason || '').trim().slice(0, 300);
+
+  await validateAdminCapFundApi({
+    adminUid,
+    recipientUid,
+    amountKsh: cleanAmount,
+    reason: cleanReason || undefined,
+  });
+
+  const meta = await fetchClientMeta();
+  const transferId = `cft_${uidSuffix()}`;
+  const txId = `tx_${uidSuffix()}_cf`;
+  const txCode = generateMalipoCode('TX-MALIPO');
+  const now = nowIso();
+  const amt = toDecimal(cleanAmount);
+  let transferOut: CapFundTransfer | null = null;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const rUserRef = doc(db, 'users', recipientUid);
+      const rWalletRef = doc(db, 'wallets', recipientUid);
+      const monRef = doc(db, 'platformMonetaryState', 'global');
+      const [rUserSnap, rWalletSnap, monSnap] = await Promise.all([
+        tx.get(rUserRef),
+        tx.get(rWalletRef),
+        tx.get(monRef),
+      ]);
+
+      if (!rUserSnap.exists() || !rWalletSnap.exists()) {
+        throw new Error('Recipient user account or wallet record not found.');
+      }
+
+      const rUser = rUserSnap.data() as UserProfile;
+      const rWallet = rWalletSnap.data() as Wallet;
+
+      if (monSnap.exists()) {
+        const mon = monSnap.data() as PlatformMonetaryState;
+        const nextTotal = toDecimal(mon.totalInPlatformKsh).plus(amt);
+        if (nextTotal.gt(PLATFORM_CAP_KSH)) {
+          throw new Error('Platform KSH 1,000,000,000,000 cap limit would be exceeded.');
+        }
+        tx.update(monRef, {
+          totalInPlatformKsh: toNumber(nextTotal),
+          totalInWalletsKsh: toNumber(toDecimal(mon.totalInWalletsKsh).plus(amt)),
+          updatedAt: now,
+        });
+      }
+
+      tx.update(rWalletRef, {
+        availableKsh: toNumber(toDecimal(rWallet.availableKsh).plus(amt)),
+        updatedAt: now,
+      });
+
+      const transferDoc: CapFundTransfer = {
+        id: transferId,
+        txCode,
+        recipientUid: rUser.uid,
+        recipientUserId: (rUser.userId || '').slice(0, 64),
+        recipientName: (rUser.fullName || 'Malipo Member').slice(0, 120),
+        recipientEmail: (rUser.email || '').slice(0, 160),
+        recipientPhone: (rUser.phone || '').slice(0, 40),
+        amountKsh: toNumber(amt),
+        reason: cleanReason,
+        adminUid,
+        adminName: (adminName || 'Administrator').slice(0, 120),
+        adminEmail: (adminEmail || '').slice(0, 160),
+        status: 'COMPLETED',
+        createdAt: now,
+      };
+      transferOut = transferDoc;
+      tx.set(doc(db, 'capFundTransfers', transferId), transferDoc);
+
+      tx.set(doc(db, 'ledgerTransactions', txId), {
+        id: txId,
+        txCode,
+        type: 'ADMIN_CAP_FUND' as LedgerTxType,
+        senderUid: adminUid,
+        senderLabel: 'Malipo Cap Fund (Admin)',
+        receiverUid: rUser.uid,
+        receiverLabel: `${rUser.fullName} (${rUser.userId})`.slice(0, 120),
+        amountKsh: toNumber(amt),
+        feeKsh: 0,
+        currency: 'KSH',
+        status: 'COMPLETED',
+        reference: (cleanReason || 'Admin Cap Fund Credit').slice(0, 160),
+        createdAt: now,
+      });
+
+      const nId = `ntf_${uidSuffix()}_cf`;
+      tx.set(doc(db, 'notifications', nId), {
+        id: nId,
+        recipientUid: rUser.uid,
+        title: 'Cap Fund Deposit Credited',
+        body: `Your Malipo wallet was credited with KSH ${toNumber(amt).toLocaleString()} Cap Fund (${txCode}).${
+          cleanReason ? ` Note: ${cleanReason}` : ''
+        }`.slice(0, 400),
+        category: 'WALLET',
+        read: false,
+        createdAt: now,
+      });
+
+      const logId = `log_${uidSuffix()}_cf`;
+      tx.set(doc(db, 'auditLogs', logId), {
+        id: logId,
+        actorUid: adminUid,
+        actorLabel: (adminName || adminEmail || 'Admin').slice(0, 120),
+        action: 'ADMIN_CAP_FUND_TRANSFER',
+        targetType: 'WALLET',
+        targetId: rUser.uid,
+        summary: `Admin credited KSH ${toNumber(amt).toLocaleString()} Cap Fund to ${rUser.fullName} (${rUser.userId})${
+          cleanReason ? ` · ${cleanReason}` : ''
+        }`.slice(0, 400),
+        previousStatus: 'CAP_AVAILABLE',
+        newStatus: 'COMPLETED',
+        device: meta.device,
+        ip: meta.ip,
+        txCode,
+        createdAt: now,
+      });
+    });
+
+    void emitRealtimeEvent({
+      topic: 'wallet',
+      event: 'wallet:updated',
+      actorUid: adminUid,
+      targetUids: [adminUid, recipientUid],
+      payload: { txCode, amountKsh: toNumber(amt), type: 'ADMIN_CAP_FUND' },
+    });
+
+    if (!transferOut) throw new Error('Cap Fund transfer did not complete.');
+    return { txCode, transfer: transferOut };
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('permission')) throw error;
+    handleFirestoreError(error, OperationType.WRITE, `wallets/${recipientUid}`);
   }
 }

@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { doc, getDoc } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, limit, query, where } from 'firebase/firestore';
 import { flexRender } from '@tanstack/react-table';
 import {
   legacyCreateColumnHelper as createColumnHelper,
@@ -34,22 +34,28 @@ import {
   PlayCircle,
   X,
   Building2,
+  Send,
+  Search,
+  Wallet as WalletIcon,
+  AlertTriangle,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { db } from '../lib/firebase';
-import { formatKsh, PLATFORM_CAP_KSH, toDecimal } from '../lib/money';
+import { ADMIN_CAP_FUND_MAX_KSH, formatKsh, PLATFORM_CAP_KSH, toDecimal } from '../lib/money';
 import {
   adminDeleteShop,
   adminManageFundingProvider,
   adminModerateProduct,
   adminResolveEscrowFundDispute,
   adminResolveOrderDispute,
+  adminSendCapFund,
   adminSetShopStatus,
   adminSetUserStatus,
 } from '../lib/malipoEngine';
 import { DisputeDossierModal } from './DisputeDossierModal';
 import type {
   AuditLog,
+  CapFundTransfer,
   DisputeCase,
   EscrowProvider,
   EscrowTransaction,
@@ -60,6 +66,7 @@ import type {
   ProviderApplication,
   Shop,
   UserProfile,
+  Wallet,
 } from '../types/malipo';
 
 interface Props {
@@ -75,6 +82,7 @@ interface Props {
   escrowTxs: EscrowTransaction[];
   transactions: LedgerTransaction[];
   auditLogs: AuditLog[];
+  capFundTransfers?: CapFundTransfer[];
   usersCount: number;
   productsCount: number;
 }
@@ -94,6 +102,7 @@ export const TreasuryAdminView: React.FC<Props> = ({
   escrowTxs,
   transactions,
   auditLogs,
+  capFundTransfers = [],
   usersCount,
   productsCount,
 }) => {
@@ -111,6 +120,21 @@ export const TreasuryAdminView: React.FC<Props> = ({
   const [reviewAppLoading, setReviewAppLoading] = useState(false);
   const [providerAdminNote, setProviderAdminNote] = useState('');
   const auditScrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Send Cap Fund state
+  const [capUserQuery, setCapUserQuery] = useState('');
+  const [capRemoteUsers, setCapRemoteUsers] = useState<UserProfile[]>([]);
+  const [capSearching, setCapSearching] = useState(false);
+  const [selectedRecipient, setSelectedRecipient] = useState<UserProfile | null>(null);
+  const [selectedRecipientWallet, setSelectedRecipientWallet] = useState<Wallet | null>(null);
+  const [capWalletLoading, setCapWalletLoading] = useState(false);
+  const [capAmountInput, setCapAmountInput] = useState('');
+  const [capReasonCategory, setCapReasonCategory] = useState('Promotion');
+  const [capReasonNote, setCapReasonNote] = useState('');
+  const [capConfirmOpen, setCapConfirmOpen] = useState(false);
+  const [capSending, setCapSending] = useState(false);
+  const [capLogSearch, setCapLogSearch] = useState('');
+  const capSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   const chartData = useMemo(() => {
     const mkt = monetary?.marketplaceFeeRevenueKsh || 0;
@@ -435,6 +459,174 @@ export const TreasuryAdminView: React.FC<Props> = ({
     }
   };
 
+  const matchedCapUsers = useMemo(() => {
+    const q = capUserQuery.trim().toLowerCase();
+    const digitsOnly = q.replace(/\D/g, '');
+    const poolMap = new Map<string, UserProfile>();
+    allUsers.forEach((u) => poolMap.set(u.uid, u));
+    capRemoteUsers.forEach((u) => poolMap.set(u.uid, u));
+    const pool = Array.from(poolMap.values());
+    if (!q) return pool.slice(0, 8);
+    return pool
+      .filter((u) => {
+        const emailLower = (u.email || '').toLowerCase();
+        const usernamePart = emailLower.split('@')[0] || '';
+        const phoneRaw = (u.phone || '').toLowerCase();
+        const phoneDigits = (u.phone || '').replace(/\D/g, '');
+        return (
+          (u.userId || '').toLowerCase().includes(q) ||
+          (u.uid || '').toLowerCase().includes(q) ||
+          (u.walletId || '').toLowerCase().includes(q) ||
+          (u.fullName || '').toLowerCase().includes(q) ||
+          emailLower.includes(q) ||
+          usernamePart.includes(q) ||
+          phoneRaw.includes(q) ||
+          (digitsOnly.length >= 4 && phoneDigits.includes(digitsOnly))
+        );
+      })
+      .slice(0, 12);
+  }, [allUsers, capRemoteUsers, capUserQuery]);
+
+  const parsedCapAmount = Number(capAmountInput);
+  const capAmountError = useMemo(() => {
+    if (!capAmountInput.trim()) return '';
+    if (!Number.isFinite(parsedCapAmount) || parsedCapAmount <= 0) {
+      return 'Enter a valid transfer amount greater than KSH 0.';
+    }
+    if (parsedCapAmount > ADMIN_CAP_FUND_MAX_KSH) {
+      return `Transfer blocked: maximum amount per transaction is ${formatKsh(ADMIN_CAP_FUND_MAX_KSH)}.`;
+    }
+    return '';
+  }, [capAmountInput, parsedCapAmount]);
+
+  const isCapAmountValid =
+    capAmountInput.trim().length > 0 &&
+    Number.isFinite(parsedCapAmount) &&
+    parsedCapAmount > 0 &&
+    parsedCapAmount <= ADMIN_CAP_FUND_MAX_KSH;
+
+  const combinedCapReason = useMemo(() => {
+    const detail = capReasonNote.trim();
+    if (capReasonCategory === 'Custom') return detail;
+    return detail ? `${capReasonCategory}: ${detail}` : capReasonCategory;
+  }, [capReasonCategory, capReasonNote]);
+
+  const filteredCapFundLogs = useMemo(() => {
+    const q = capLogSearch.trim().toLowerCase();
+    if (!q) return capFundTransfers;
+    return capFundTransfers.filter(
+      (t) =>
+        t.txCode.toLowerCase().includes(q) ||
+        t.recipientName.toLowerCase().includes(q) ||
+        t.recipientUserId.toLowerCase().includes(q) ||
+        (t.recipientEmail || '').toLowerCase().includes(q) ||
+        (t.recipientPhone || '').toLowerCase().includes(q) ||
+        t.adminName.toLowerCase().includes(q) ||
+        (t.reason || '').toLowerCase().includes(q)
+    );
+  }, [capFundTransfers, capLogSearch]);
+
+  const handleSelectCapRecipient = async (user: UserProfile) => {
+    setSelectedRecipient(user);
+    setSelectedRecipientWallet(null);
+    setCapWalletLoading(true);
+    try {
+      const snap = await getDoc(doc(db, 'wallets', user.uid));
+      if (snap.exists()) {
+        setSelectedRecipientWallet(snap.data() as Wallet);
+      } else {
+        toast.error('Wallet document not found for this user.');
+      }
+    } catch {
+      toast.error('Unable to load user wallet balance.');
+    } finally {
+      setCapWalletLoading(false);
+    }
+  };
+
+  const handleLookupCapUsers = async () => {
+    const raw = capUserQuery.trim();
+    if (!raw) return;
+    setCapSearching(true);
+    try {
+      const found: UserProfile[] = [];
+      const seen = new Set<string>();
+      const pushDoc = (u: UserProfile) => {
+        if (u?.uid && !seen.has(u.uid)) {
+          seen.add(u.uid);
+          found.push(u);
+        }
+      };
+
+      // Direct UID lookup
+      if (!raw.includes('@') && !raw.includes(' ')) {
+        const directSnap = await getDoc(doc(db, 'users', raw));
+        if (directSnap.exists()) pushDoc(directSnap.data() as UserProfile);
+      }
+
+      const [byUserId, byEmailRaw, byEmailLower, byPhone] = await Promise.all([
+        getDocs(query(collection(db, 'users'), where('userId', '==', raw), limit(5))),
+        getDocs(query(collection(db, 'users'), where('email', '==', raw), limit(5))),
+        getDocs(query(collection(db, 'users'), where('email', '==', raw.toLowerCase()), limit(5))),
+        getDocs(query(collection(db, 'users'), where('phone', '==', raw), limit(5))),
+      ]);
+      [byUserId, byEmailRaw, byEmailLower, byPhone].forEach((snap) =>
+        snap.docs.forEach((d) => pushDoc(d.data() as UserProfile))
+      );
+
+      if (found.length > 0) {
+        setCapRemoteUsers((prev) => {
+          const merged = new Map<string, UserProfile>();
+          prev.forEach((u) => merged.set(u.uid, u));
+          found.forEach((u) => merged.set(u.uid, u));
+          return Array.from(merged.values());
+        });
+        if (found.length === 1) {
+          void handleSelectCapRecipient(found[0]);
+        }
+      } else if (matchedCapUsers.length === 0) {
+        toast.info('No matching user account found in directory.');
+      }
+    } catch {
+      toast.error('User directory search failed.');
+    } finally {
+      setCapSearching(false);
+    }
+  };
+
+  const handleConfirmCapFundTransfer = async () => {
+    if (!profile || !selectedRecipient) return;
+    if (!isCapAmountValid) {
+      toast.error(capAmountError || 'Enter a valid amount up to KSH 2,000,000.');
+      return;
+    }
+    setCapSending(true);
+    try {
+      const { txCode } = await adminSendCapFund({
+        adminUid: profile.uid,
+        adminName: profile.fullName,
+        adminEmail: profile.email,
+        recipientUid: selectedRecipient.uid,
+        amountKsh: parsedCapAmount,
+        reason: combinedCapReason,
+      });
+      toast.success(
+        `Credited ${formatKsh(parsedCapAmount)} Cap Fund to ${selectedRecipient.fullName} (${txCode})`
+      );
+      setCapConfirmOpen(false);
+      setCapAmountInput('');
+      setCapReasonNote('');
+      const refreshedWallet = await getDoc(doc(db, 'wallets', selectedRecipient.uid));
+      if (refreshedWallet.exists()) {
+        setSelectedRecipientWallet(refreshedWallet.data() as Wallet);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Cap Fund transfer failed');
+    } finally {
+      setCapSending(false);
+    }
+  };
+
   const liveActiveDispute = activeDispute
     ? disputes.find((d) => d.id === activeDispute.id) || activeDispute
     : null;
@@ -448,14 +640,31 @@ export const TreasuryAdminView: React.FC<Props> = ({
             1% Marketplace Fee + KSH 5,000 Provider Registration Revenue · Hard Cap: KSH 1,000,000,000,000
           </p>
         </div>
-        <button
-          type="button"
-          onClick={runReconciliationCheck}
-          className="px-4 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Run Ledger Reconciliation</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                document
+                  .getElementById('send-cap-fund-panel')
+                  ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                setTimeout(() => capSearchInputRef.current?.focus(), 250);
+              }}
+              className="px-4 py-2 text-xs font-medium bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>Send Cap Fund</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={runReconciliationCheck}
+            className="px-4 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Run Ledger Reconciliation</span>
+          </button>
+        </div>
       </div>
 
       {reconciliationReport && (
@@ -545,6 +754,326 @@ export const TreasuryAdminView: React.FC<Props> = ({
       {isAdmin && (
         <div className="space-y-6 pt-4 border-t border-slate-200">
           <h2 className="text-xl font-semibold text-slate-900">Administrator Governance & Disputes</h2>
+
+          {/* Send Cap Fund Transfer Panel */}
+          <div id="send-cap-fund-panel" className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700 shrink-0">
+                  <Send className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-base font-semibold text-slate-900">Send Cap Fund</h3>
+                  <p className="text-xs text-slate-500">
+                    Credit funds directly to a user&apos;s Malipo Market wallet for promotions, refunds, rewards, or support adjustments.
+                  </p>
+                </div>
+              </div>
+              <div className="text-xs font-mono-num font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5 whitespace-nowrap">
+                Max Limit: {formatKsh(ADMIN_CAP_FUND_MAX_KSH)} / tx
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Step 1: Search & Select Recipient */}
+              <div className="lg:col-span-6 space-y-3">
+                <label className="block text-xs font-semibold text-slate-800">
+                  1. Search Recipient User (User ID, Username / Name, Email, or Phone)
+                </label>
+                <div className="flex gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      ref={capSearchInputRef}
+                      type="text"
+                      value={capUserQuery}
+                      onChange={(e) => setCapUserQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleLookupCapUsers();
+                        }
+                      }}
+                      placeholder="e.g. ML-USER-..., john, user@email.com, +2547..."
+                      className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={capSearching || !capUserQuery.trim()}
+                    onClick={() => void handleLookupCapUsers()}
+                    className="px-3.5 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {capSearching ? 'Searching...' : 'Find User'}
+                  </button>
+                </div>
+
+                <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-60 overflow-y-auto bg-slate-50/40">
+                  {matchedCapUsers.length === 0 ? (
+                    <p className="p-4 text-xs text-slate-500 text-center">
+                      No matching accounts in view. Click &quot;Find User&quot; to query exact User ID, email, or phone.
+                    </p>
+                  ) : (
+                    matchedCapUsers.map((u) => {
+                      const isSelected = selectedRecipient?.uid === u.uid;
+                      return (
+                        <button
+                          key={u.uid}
+                          type="button"
+                          onClick={() => void handleSelectCapRecipient(u)}
+                          className={`w-full text-left px-3.5 py-2.5 text-xs transition-colors flex items-center justify-between gap-3 ${
+                            isSelected ? 'bg-emerald-50 border-l-2 border-emerald-700' : 'hover:bg-white'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-900 truncate">
+                              {u.fullName}{' '}
+                              <span className="font-mono-num font-normal text-slate-500">
+                                ({u.userId})
+                              </span>
+                            </p>
+                            <p className="text-[11px] text-slate-500 truncate">
+                              {u.email}
+                              {u.phone ? ` · ${u.phone}` : ''}
+                            </p>
+                          </div>
+                          <span
+                            className={`text-[11px] font-medium shrink-0 ${
+                              isSelected
+                                ? 'text-emerald-700'
+                                : u.status === 'SUSPENDED'
+                                  ? 'text-red-600'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            {isSelected ? 'Selected' : u.status}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Step 2: Amount, Reason & Wallet Credit */}
+              <div className="lg:col-span-6 space-y-4">
+                {selectedRecipient ? (
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <p className="text-[11px] text-slate-500">Selected Recipient</p>
+                        <p className="text-sm font-semibold text-slate-900">
+                          {selectedRecipient.fullName}
+                        </p>
+                        <p className="text-xs text-slate-600 font-mono-num">
+                          {selectedRecipient.userId} · {selectedRecipient.email}
+                          {selectedRecipient.phone ? ` · ${selectedRecipient.phone}` : ''}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedRecipient(null);
+                          setSelectedRecipientWallet(null);
+                        }}
+                        className="text-xs text-slate-500 hover:text-slate-800"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                    <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="inline-flex items-center gap-1.5 text-slate-600">
+                        <WalletIcon className="w-3.5 h-3.5 text-emerald-700" />
+                        Current Wallet Balance:
+                      </span>
+                      <span className="font-mono-num font-semibold text-slate-900">
+                        {capWalletLoading
+                          ? 'Loading...'
+                          : selectedRecipientWallet
+                            ? formatKsh(selectedRecipientWallet.availableKsh)
+                            : 'Unavailable'}
+                      </span>
+                    </div>
+                    {selectedRecipientWallet && isCapAmountValid && (
+                      <div className="flex items-center justify-between text-xs text-emerald-800 font-medium">
+                        <span>Projected Balance After Credit:</span>
+                        <span className="font-mono-num font-semibold">
+                          {formatKsh(
+                            toDecimal(selectedRecipientWallet.availableKsh)
+                              .plus(parsedCapAmount)
+                              .toNumber()
+                          )}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="bg-slate-50 border border-dashed border-slate-300 rounded-lg p-4 text-xs text-slate-500">
+                    Select a user from the search results to view their current wallet balance and initiate a Cap Fund transfer.
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-800 mb-1">
+                      2. Transfer Amount (KSH · Max {formatKsh(ADMIN_CAP_FUND_MAX_KSH)})
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={ADMIN_CAP_FUND_MAX_KSH}
+                      step="any"
+                      value={capAmountInput}
+                      onChange={(e) => setCapAmountInput(e.target.value)}
+                      placeholder="Enter amount in KSH (max 2,000,000)"
+                      className={`w-full px-3 py-2 text-sm font-mono-num bg-white border rounded-lg ${
+                        capAmountError ? 'border-red-400 focus:outline-red-500' : 'border-slate-200'
+                      }`}
+                    />
+                    {capAmountError && (
+                      <p className="mt-1 text-xs text-red-600 font-medium flex items-center gap-1">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>{capAmountError}</span>
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Transfer Category
+                      </label>
+                      <select
+                        value={capReasonCategory}
+                        onChange={(e) => setCapReasonCategory(e.target.value)}
+                        className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                      >
+                        <option value="Promotion">Promotion</option>
+                        <option value="Refund">Refund</option>
+                        <option value="Reward">Reward</option>
+                        <option value="Support Resolution">Support Resolution</option>
+                        <option value="Manual Wallet Adjustment">Manual Wallet Adjustment</option>
+                        <option value="Custom">Custom Reason</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Note / Reference (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={240}
+                        value={capReasonNote}
+                        onChange={(e) => setCapReasonNote(e.target.value)}
+                        placeholder="Ticket ID or credit note..."
+                        className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="pt-1 flex justify-end">
+                    <button
+                      type="button"
+                      disabled={
+                        !selectedRecipient ||
+                        !selectedRecipientWallet ||
+                        !isCapAmountValid ||
+                        capSending
+                      }
+                      onClick={() => setCapConfirmOpen(true)}
+                      className="px-5 py-2.5 bg-emerald-700 text-white text-xs font-semibold rounded-lg hover:bg-emerald-800 disabled:opacity-50 inline-flex items-center gap-2"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Review & Send Cap Fund</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Admin Cap Fund Transaction Logs */}
+            <div className="pt-4 border-t border-slate-200 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-900">
+                    Admin Cap Fund Transaction Logs ({filteredCapFundLogs.length})
+                  </h4>
+                  <p className="text-xs text-slate-500">
+                    Immutable record of every Cap Fund transfer, initiator, recipient, and settlement status.
+                  </p>
+                </div>
+                <input
+                  type="text"
+                  value={capLogSearch}
+                  onChange={(e) => setCapLogSearch(e.target.value)}
+                  placeholder="Filter by TX ID, recipient, admin..."
+                  className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg w-full sm:w-64"
+                />
+              </div>
+
+              {filteredCapFundLogs.length === 0 ? (
+                <p className="text-xs text-slate-500 py-3">
+                  No Admin Cap Fund transfers recorded yet.
+                </p>
+              ) : (
+                <div className="overflow-x-auto max-h-80 border border-slate-200 rounded-lg">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50 text-slate-500 border-b border-slate-200 sticky top-0">
+                      <tr>
+                        <th className="py-2.5 px-3 font-medium whitespace-nowrap">Transaction ID</th>
+                        <th className="py-2.5 px-3 font-medium whitespace-nowrap">Recipient User</th>
+                        <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">Amount</th>
+                        <th className="py-2.5 px-3 font-medium whitespace-nowrap">Initiated By</th>
+                        <th className="py-2.5 px-3 font-medium whitespace-nowrap">Date & Time</th>
+                        <th className="py-2.5 px-3 font-medium whitespace-nowrap">Reason</th>
+                        <th className="py-2.5 px-3 font-medium whitespace-nowrap">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredCapFundLogs.map((log) => (
+                        <tr key={log.id} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 px-3 font-mono-num font-semibold text-slate-900 whitespace-nowrap">
+                            {log.txCode}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <p className="font-medium text-slate-900">{log.recipientName}</p>
+                            <p className="text-[11px] text-slate-500 font-mono-num">
+                              {log.recipientUserId}
+                              {log.recipientEmail ? ` · ${log.recipientEmail}` : ''}
+                            </p>
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-emerald-700 whitespace-nowrap">
+                            {formatKsh(log.amountKsh)}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <p className="text-slate-800 font-medium">{log.adminName}</p>
+                            {log.adminEmail && (
+                              <p className="text-[11px] text-slate-500">{log.adminEmail}</p>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-slate-600 whitespace-nowrap">
+                            {log.createdAt ? dayjs(log.createdAt).format('DD MMM YYYY, HH:mm:ss') : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600 max-w-[200px] truncate" title={log.reason || ''}>
+                            {log.reason || '—'}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span
+                              className={`font-semibold ${
+                                log.status === 'COMPLETED' ? 'text-emerald-700' : 'text-red-600'
+                              }`}
+                            >
+                              {log.status}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
 
           {/* Funding Provider Applications & Directory */}
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
@@ -1339,6 +1868,109 @@ export const TreasuryAdminView: React.FC<Props> = ({
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Remove</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Cap Fund Transfer Modal */}
+      {capConfirmOpen && selectedRecipient && selectedRecipientWallet && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-700 shrink-0">
+                  <AlertTriangle className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-base font-semibold text-slate-900">
+                    Confirm Cap Fund Transfer
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Verify recipient and KSH amount before crediting wallet.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={capSending}
+                onClick={() => setCapConfirmOpen(false)}
+                className="p-1.5 border border-slate-200 rounded-lg text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-2.5 text-xs">
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Recipient</span>
+                <span className="font-semibold text-slate-900 text-right">
+                  {selectedRecipient.fullName}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">User ID</span>
+                <span className="font-mono-num text-slate-800">{selectedRecipient.userId}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Email / Phone</span>
+                <span className="text-slate-700 text-right">
+                  {selectedRecipient.email}
+                  {selectedRecipient.phone ? ` · ${selectedRecipient.phone}` : ''}
+                </span>
+              </div>
+              <div className="border-t border-slate-200 pt-2.5 flex justify-between gap-3">
+                <span className="text-slate-500">Current Wallet</span>
+                <span className="font-mono-num text-slate-800">
+                  {formatKsh(selectedRecipientWallet.availableKsh)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Cap Fund Credit</span>
+                <span className="font-mono-num font-semibold text-emerald-700">
+                  + {formatKsh(parsedCapAmount)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3 font-semibold text-slate-900">
+                <span>New Wallet Balance</span>
+                <span className="font-mono-num">
+                  {formatKsh(
+                    toDecimal(selectedRecipientWallet.availableKsh)
+                      .plus(parsedCapAmount)
+                      .toNumber()
+                  )}
+                </span>
+              </div>
+              {combinedCapReason && (
+                <div className="border-t border-slate-200 pt-2.5 flex justify-between gap-3">
+                  <span className="text-slate-500">Reason</span>
+                  <span className="text-slate-800 text-right">{combinedCapReason}</span>
+                </div>
+              )}
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Initiated By</span>
+                <span className="text-slate-800 text-right">{profile?.fullName || 'Admin'}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={capSending}
+                onClick={() => setCapConfirmOpen(false)}
+                className="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={capSending}
+                onClick={() => void handleConfirmCapFundTransfer()}
+                className="px-4 py-2 text-xs font-semibold bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>{capSending ? 'Processing...' : 'Confirm & Credit Wallet'}</span>
               </button>
             </div>
           </div>

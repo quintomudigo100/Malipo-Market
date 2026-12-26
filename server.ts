@@ -363,6 +363,28 @@ async function bootstrap() {
     return res.status(result.status).json(result.body);
   });
 
+  const ValidateCapFundSchema = z.object({
+    adminUid: z.string().min(1).max(128),
+    recipientUid: z.string().min(1).max(128),
+    amountKsh: z
+      .number()
+      .finite()
+      .positive('Transfer amount must be greater than KSH 0.')
+      .max(2_000_000, 'Maximum transfer per transaction is KSH 2,000,000.'),
+    reason: z.string().trim().max(300).optional(),
+  });
+
+  app.post('/api/admin/validate-cap-fund', (req, res) => {
+    const parsed = ValidateCapFundSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        allowed: false,
+        error: parsed.error.issues[0]?.message || 'Invalid Cap Fund transfer parameters.',
+      });
+    }
+    return res.json({ allowed: true, maxPerTxKsh: 2_000_000 });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
