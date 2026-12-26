@@ -1389,7 +1389,7 @@ export const FloatlinkEscrowView: React.FC<Props> = ({
                 type="text"
                 value={shopContextName}
                 onChange={(e) => setShopContextName(e.target.value)}
-                placeholder="e.g. Westlands Digital & Audio"
+                placeholder="e.g. Enter shop name or deposit purpose"
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
               />
             </div>

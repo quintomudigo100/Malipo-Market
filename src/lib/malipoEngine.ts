@@ -1,11 +1,16 @@
 import Decimal from 'decimal.js';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
+  collection,
+  deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  query,
   runTransaction,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -14,7 +19,13 @@ import {
   handleFirestoreError,
   OperationType,
 } from './firebase';
-import { emitRealtimeEvent, fetchClientMeta } from './apiClient';
+import {
+  emitRealtimeEvent,
+  fetchClientMeta,
+  validateProductGuardApi,
+  validateShopCreateApi,
+} from './apiClient';
+import { PENDING_DELIVERY_STATUSES, POLEPOLE_LOCK_MESSAGE } from './productProtection';
 import {
   computeDiscountedCollateral,
   computeFundNetKsh,
@@ -30,10 +41,10 @@ import {
   toNumber,
 } from './money';
 import {
-  buildSeedProducts,
   buildSeedProviderAndFunds,
-  buildSeedShops,
   INITIAL_CATEGORIES,
+  LEGACY_DEMO_PRODUCT_IDS,
+  LEGACY_DEMO_SHOP_IDS,
 } from '../data/kenyaCatalog';
 import type {
   ApprovalHistoryEntry,
@@ -184,14 +195,9 @@ export async function initializePlatformCatalogOnce(adminUser: FirebaseUser): Pr
     const now = nowIso();
     const { provider, funds } = buildSeedProviderAndFunds(adminUser.uid);
 
+    // Seed marketplace categories only — zero demo shops or demo products.
     for (const cat of INITIAL_CATEGORIES) {
       batch.set(doc(db, 'categories', cat.id), cat);
-    }
-    for (const shop of buildSeedShops(adminUser.uid)) {
-      batch.set(doc(db, 'shops', shop.id), shop);
-    }
-    for (const product of buildSeedProducts(adminUser.uid)) {
-      batch.set(doc(db, 'products', product.id), product);
     }
 
     batch.set(doc(db, 'escrowProviders', adminUser.uid), provider);
@@ -222,7 +228,7 @@ export async function initializePlatformCatalogOnce(adminUser: FirebaseUser): Pr
     };
     batch.set(monRef, monetary);
 
-    batch.set(doc(db, 'users', adminUser.uid), { isSeller: true, isProvider: true, updatedAt: now }, { merge: true });
+    batch.set(doc(db, 'users', adminUser.uid), { isProvider: true, updatedAt: now }, { merge: true });
     batch.set(doc(db, 'auditLogs', `log_init_${Date.now()}`), {
       id: `log_init_${Date.now()}`,
       actorUid: adminUser.uid,
@@ -230,7 +236,7 @@ export async function initializePlatformCatalogOnce(adminUser: FirebaseUser): Pr
       action: 'PLATFORM_CATALOG_INITIALIZED',
       targetType: 'PLATFORM',
       targetId: 'global',
-      summary: 'Initialized 14 marketplace categories, 4 Kenyan shops, 6 products, and FloatLink treasury baseline.',
+      summary: 'Initialized 14 marketplace categories and FloatLink treasury baseline (zero demo shops or products).',
       previousStatus: 'UNINITIALIZED',
       newStatus: 'ACTIVE',
       device: meta.device,
@@ -243,6 +249,115 @@ export async function initializePlatformCatalogOnce(adminUser: FirebaseUser): Pr
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'platformMonetaryState/global');
+  }
+}
+
+/**
+ * One-time idempotent cleanup removing strictly legacy demonstration shops,
+ * products, and any reviews attached directly to those demo product IDs.
+ * Never deletes genuine user accounts, real shops, real products, or orders.
+ */
+export async function purgeLegacyDemoRecordsOnce(adminUser: FirebaseUser): Promise<{
+  deletedShops: number;
+  deletedProducts: number;
+  deletedReviews: number;
+}> {
+  if (!isBootstrapAdminEmail(adminUser.email)) {
+    return { deletedShops: 0, deletedProducts: 0, deletedReviews: 0 };
+  }
+
+  const sentinelRef = doc(db, 'auditLogs', 'log_demo_cleanup_v1');
+  try {
+    const sentinelSnap = await getDoc(sentinelRef);
+    if (sentinelSnap.exists()) {
+      return { deletedShops: 0, deletedProducts: 0, deletedReviews: 0 };
+    }
+
+    const demoShopIdSet = new Set(LEGACY_DEMO_SHOP_IDS);
+    const demoProductIdSet = new Set(LEGACY_DEMO_PRODUCT_IDS);
+    let deletedShops = 0;
+    let deletedProducts = 0;
+    let deletedReviews = 0;
+
+    // 1. Delete exact legacy demo shops
+    for (const shopId of LEGACY_DEMO_SHOP_IDS) {
+      const sRef = doc(db, 'shops', shopId);
+      const sSnap = await getDoc(sRef);
+      if (sSnap.exists()) {
+        await deleteDoc(sRef);
+        deletedShops += 1;
+      }
+    }
+
+    // 2. Delete exact legacy demo products and any products still pointing to a demo shopId
+    const productsToDelete = new Set<string>(LEGACY_DEMO_PRODUCT_IDS);
+    for (const shopId of LEGACY_DEMO_SHOP_IDS) {
+      const pSnap = await getDocs(query(collection(db, 'products'), where('shopId', '==', shopId)));
+      pSnap.forEach((d) => productsToDelete.add(d.id));
+    }
+
+    for (const prodId of productsToDelete) {
+      const pRef = doc(db, 'products', prodId);
+      const pSnap = await getDoc(pRef);
+      if (pSnap.exists()) {
+        await deleteDoc(pRef);
+        deletedProducts += 1;
+      }
+    }
+
+    // 3. Remove reviews attached exclusively to deleted demo shops/products
+    const allReviewsSnap = await getDocs(collection(db, 'reviews'));
+    for (const revDoc of allReviewsSnap.docs) {
+      const data = revDoc.data() as { productId?: string; shopId?: string };
+      if (
+        (data.productId && demoProductIdSet.has(data.productId)) ||
+        (data.shopId && demoShopIdSet.has(data.shopId))
+      ) {
+        await deleteDoc(revDoc.ref);
+        deletedReviews += 1;
+      }
+    }
+
+    // 4. Reset admin isSeller flag ONLY if admin has no genuine shop remaining
+    const adminShopsSnap = await getDocs(
+      query(collection(db, 'shops'), where('ownerUid', '==', adminUser.uid))
+    );
+    if (adminShopsSnap.empty) {
+      await updateDoc(doc(db, 'users', adminUser.uid), {
+        isSeller: false,
+        updatedAt: nowIso(),
+      });
+    }
+
+    const meta = await fetchClientMeta();
+    await setDoc(sentinelRef, {
+      id: 'log_demo_cleanup_v1',
+      actorUid: adminUser.uid,
+      actorLabel: adminUser.email || 'Admin',
+      action: 'LEGACY_DEMO_DATA_PURGED',
+      targetType: 'PLATFORM',
+      targetId: 'global',
+      summary: `Removed ${deletedShops} demo shops, ${deletedProducts} demo products, and ${deletedReviews} demo reviews. All genuine user records preserved.`,
+      previousStatus: 'SEEDED',
+      newStatus: 'USER_DRIVEN',
+      device: meta.device,
+      ip: meta.ip,
+      createdAt: nowIso(),
+    });
+
+    if (deletedShops > 0 || deletedProducts > 0) {
+      void emitRealtimeEvent({
+        topic: 'market',
+        event: 'product:updated',
+        actorUid: adminUser.uid,
+        broadcastMarket: true,
+        payload: { demoPurged: true },
+      });
+    }
+
+    return { deletedShops, deletedProducts, deletedReviews };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'shops/products');
   }
 }
 
@@ -440,6 +555,9 @@ export async function createMarketplaceOrder(params: {
       tx.update(productRef, {
         quantity: liveProd.quantity - 1,
         status: liveProd.quantity - 1 === 0 ? 'OUT_OF_STOCK' : liveProd.status,
+        activePolepoleCount: Number(liveProd.activePolepoleCount || 0) + 1,
+        pendingEscrowCount: Number(liveProd.pendingEscrowCount || 0) + 1,
+        updatedAt: now,
       });
 
       if (mSnap.exists()) {
@@ -601,7 +719,15 @@ export async function createMarketplaceOrder(params: {
       actorUid: buyerUid,
       targetUids: [buyerUid, product.ownerUid],
       broadcastMarket: true,
-      payload: { orderId, orderCode, status: 'PENDING_SHOP_APPROVAL', shopId: product.shopId },
+      payload: { orderId, orderCode, productId: product.id, status: 'PENDING_SHOP_APPROVAL', shopId: product.shopId },
+    });
+    void emitRealtimeEvent({
+      topic: 'polepole',
+      event: 'polepole:updated',
+      actorUid: buyerUid,
+      targetUids: [buyerUid, product.ownerUid],
+      broadcastMarket: true,
+      payload: { productId: product.id, locked: true },
     });
 
     return { orderId, orderCode, txCode };
@@ -691,12 +817,13 @@ export async function shopOwnerTradeAction(params: {
 
         if (pSnap.exists()) {
           const prod = pSnap.data() as Product;
-          if (prod.status !== 'REMOVED') {
-            tx.update(productRef, {
-              quantity: prod.quantity + 1,
-              status: prod.status === 'OUT_OF_STOCK' ? 'ACTIVE' : prod.status,
-            });
-          }
+          tx.update(productRef, {
+            quantity: prod.status !== 'REMOVED' ? prod.quantity + 1 : prod.quantity,
+            status: prod.status === 'OUT_OF_STOCK' ? 'ACTIVE' : prod.status,
+            activePolepoleCount: Math.max(0, Number(prod.activePolepoleCount || 0) - 1),
+            pendingEscrowCount: Math.max(0, Number(prod.pendingEscrowCount || 0) - 1),
+            updatedAt: now,
+          });
         }
 
         if (mSnap.exists()) {
@@ -852,6 +979,14 @@ export async function shopOwnerTradeAction(params: {
         targetUids: [buyerUidToNotify],
         payload: { orderId },
       });
+      void emitRealtimeEvent({
+        topic: 'polepole',
+        event: 'polepole:updated',
+        actorUid: sellerUid,
+        targetUids: [sellerUid, buyerUidToNotify],
+        broadcastMarket: true,
+        payload: { orderId, unlocked: true },
+      });
     }
 
     return txCode;
@@ -976,6 +1111,8 @@ export async function payOrderInstallment(
 
       const order = oSnap.data() as Order;
       const wallet = wSnap.data() as Wallet;
+      const productRef = doc(db, 'products', order.productId);
+      const pSnap = await tx.get(productRef);
       sellerUidToNotify = order.sellerUid;
 
       if (order.buyerUid !== buyerUid) throw new Error('Only the buyer can pay installments.');
@@ -1021,6 +1158,14 @@ export async function payOrderInstallment(
         nextPaymentDate: nextRemaining.eq(0) ? 'Completed' : order.nextPaymentDate,
         updatedAt: now,
       });
+
+      if (nextRemaining.eq(0) && pSnap.exists()) {
+        const liveProd = pSnap.data() as Product;
+        tx.update(productRef, {
+          pendingDeliveryCount: Number(liveProd.pendingDeliveryCount || 0) + 1,
+          updatedAt: now,
+        });
+      }
 
       if (mSnap.exists()) {
         const mon = mSnap.data() as PlatformMonetaryState;
@@ -1230,10 +1375,12 @@ export async function advanceOrderEscrowState(params: {
 
         const buyerWalletRef = doc(db, 'wallets', order.buyerUid);
         const sellerWalletRef = doc(db, 'wallets', order.sellerUid);
+        const productRef = doc(db, 'products', order.productId);
         const monRef = doc(db, 'platformMonetaryState', 'global');
-        const [bwSnap, swSnap, mSnap] = await Promise.all([
+        const [bwSnap, swSnap, pSnap, mSnap] = await Promise.all([
           tx.get(buyerWalletRef),
           tx.get(sellerWalletRef),
+          tx.get(productRef),
           tx.get(monRef),
         ]);
         if (!bwSnap.exists() || !swSnap.exists()) throw new Error('Participant wallet missing.');
@@ -1241,6 +1388,16 @@ export async function advanceOrderEscrowState(params: {
         const buyerWallet = bwSnap.data() as Wallet;
         const sellerWallet = swSnap.data() as Wallet;
         const { grossKsh, feeKsh, sellerNetKsh } = computeMarketplaceSettlement(order.escrowBalanceKsh);
+
+        if (pSnap.exists()) {
+          const liveProd = pSnap.data() as Product;
+          tx.update(productRef, {
+            activePolepoleCount: Math.max(0, Number(liveProd.activePolepoleCount || 0) - 1),
+            pendingEscrowCount: Math.max(0, Number(liveProd.pendingEscrowCount || 0) - 1),
+            pendingDeliveryCount: Math.max(0, Number(liveProd.pendingDeliveryCount || 0) - 1),
+            updatedAt: now,
+          });
+        }
 
         tx.update(buyerWalletRef, {
           escrowKsh: toNumber(Decimal.max(0, toDecimal(buyerWallet.escrowKsh).minus(grossKsh))),
@@ -1376,8 +1533,19 @@ export async function advanceOrderEscrowState(params: {
       event: 'trade:updated',
       actorUid,
       targetUids: [buyerUidOut, sellerUidOut],
+      broadcastMarket: action === 'GOODS_RECEIVED' || action === 'OPEN_DISPUTE',
       payload: { orderId, action, txCode },
     });
+    if (action === 'GOODS_RECEIVED' || action === 'OPEN_DISPUTE') {
+      void emitRealtimeEvent({
+        topic: 'polepole',
+        event: 'polepole:updated',
+        actorUid,
+        targetUids: [buyerUidOut, sellerUidOut],
+        broadcastMarket: true,
+        payload: { orderId, action, unlocked: action === 'GOODS_RECEIVED' },
+      });
+    }
 
     return txCode;
   } catch (error) {
@@ -1425,6 +1593,15 @@ export async function openOrderDisputeCase(params: {
       const liveOrder = oSnap.data() as Order;
       if (['RELEASED', 'REFUNDED', 'RESOLVED', 'TRADE_REJECTED'].includes(liveOrder.status)) {
         throw new Error('Cannot open a dispute on a settled or refunded order.');
+      }
+      const productRef = doc(db, 'products', liveOrder.productId);
+      const pSnap = await tx.get(productRef);
+      if (pSnap.exists() && liveOrder.status !== 'DISPUTED' && liveOrder.status !== 'UNDER_REVIEW') {
+        const liveProd = pSnap.data() as Product;
+        tx.update(productRef, {
+          openDisputeCount: Number(liveProd.openDisputeCount || 0) + 1,
+          updatedAt: now,
+        });
       }
 
       const disputeDoc: DisputeCase = {
@@ -1632,10 +1809,12 @@ export async function adminResolveOrderDispute(params: {
 
       const buyerWalletRef = doc(db, 'wallets', order.buyerUid);
       const sellerWalletRef = doc(db, 'wallets', order.sellerUid);
+      const productRef = doc(db, 'products', order.productId);
       const monRef = doc(db, 'platformMonetaryState', 'global');
-      const [bwSnap, swSnap, mSnap] = await Promise.all([
+      const [bwSnap, swSnap, pSnap, mSnap] = await Promise.all([
         tx.get(buyerWalletRef),
         tx.get(sellerWalletRef),
+        tx.get(productRef),
         tx.get(monRef),
       ]);
       if (!bwSnap.exists() || !swSnap.exists()) throw new Error('Wallets missing.');
@@ -1643,6 +1822,23 @@ export async function adminResolveOrderDispute(params: {
       const bw = bwSnap.data() as Wallet;
       const sw = swSnap.data() as Wallet;
       const esc = toDecimal(order.escrowBalanceKsh);
+
+      if (pSnap.exists()) {
+        const liveProd = pSnap.data() as Product;
+        const wasPendingDel = PENDING_DELIVERY_STATUSES.has(order.status) || order.remainingKsh === 0;
+        const wasDisputed = order.status === 'DISPUTED' || order.status === 'UNDER_REVIEW' || Boolean(targetDisputeId);
+        tx.update(productRef, {
+          activePolepoleCount: Math.max(0, Number(liveProd.activePolepoleCount || 0) - 1),
+          pendingEscrowCount: Math.max(0, Number(liveProd.pendingEscrowCount || 0) - 1),
+          pendingDeliveryCount: wasPendingDel
+            ? Math.max(0, Number(liveProd.pendingDeliveryCount || 0) - 1)
+            : Number(liveProd.pendingDeliveryCount || 0),
+          openDisputeCount: wasDisputed
+            ? Math.max(0, Number(liveProd.openDisputeCount || 0) - 1)
+            : Number(liveProd.openDisputeCount || 0),
+          updatedAt: now,
+        });
+      }
 
       let buyerRefund = toDecimal(0);
       let sellerCredit = toDecimal(0);
@@ -1791,7 +1987,16 @@ export async function adminResolveOrderDispute(params: {
       event: 'dispute:updated',
       actorUid: adminUid,
       targetUids: [buyerUidOut, sellerUidOut],
+      broadcastMarket: true,
       payload: { orderId, outcome, txCode },
+    });
+    void emitRealtimeEvent({
+      topic: 'polepole',
+      event: 'polepole:updated',
+      actorUid: adminUid,
+      targetUids: [buyerUidOut, sellerUidOut],
+      broadcastMarket: true,
+      payload: { orderId, unlocked: true },
     });
 
     return txCode;
@@ -3369,57 +3574,84 @@ export async function createSellerShop(params: {
   ownerName: string;
   name: string;
   description: string;
+  shopCategory?: string;
   county: string;
   town: string;
   address: string;
   phone: string;
   email: string;
   businessHours: string;
+  deliveryOptions?: string[];
+  paymentOptions?: string[];
   logoUrl: string;
   bannerUrl: string;
 }): Promise<Shop> {
-  const id = `shop_${uidSuffix()}`;
-  const shop: Shop = {
-    id,
-    ownerUid: params.ownerUid,
-    ownerName: params.ownerName,
-    name: params.name,
-    description: params.description,
-    county: params.county,
-    town: params.town,
-    address: params.address,
-    phone: params.phone,
-    email: params.email,
-    businessHours: params.businessHours,
-    logoUrl: params.logoUrl,
-    bannerUrl: params.bannerUrl,
-    rating: 5.0,
-    reviewCount: 0,
-    status: 'ACTIVE',
-    createdAt: nowIso(),
-  };
-
   try {
+    // Check Firestore for existing shop owned by this user to prevent duplicates
+    const existingShopsSnap = await getDocs(
+      query(collection(db, 'shops'), where('ownerUid', '==', params.ownerUid))
+    );
+    await validateShopCreateApi({
+      ownerUid: params.ownerUid,
+      existingShopCount: existingShopsSnap.size,
+      name: params.name,
+      shopCategory: params.shopCategory || 'General Retail',
+      county: params.county,
+      town: params.town,
+      address: params.address,
+      phone: params.phone,
+      email: params.email,
+      businessHours: params.businessHours,
+    });
+
+    const id = `shop_${uidSuffix()}`;
+    const now = nowIso();
+    const shop: Shop = {
+      id,
+      ownerUid: params.ownerUid,
+      ownerName: params.ownerName,
+      name: params.name.trim(),
+      description: params.description.trim(),
+      shopCategory: params.shopCategory || 'General Retail',
+      county: params.county,
+      town: params.town.trim(),
+      address: params.address.trim(),
+      phone: params.phone.trim(),
+      email: params.email.trim(),
+      businessHours: params.businessHours.trim(),
+      deliveryOptions: params.deliveryOptions?.length ? params.deliveryOptions : ['Same-Day Nairobi Courier', 'Nationwide G4S / Fargo'],
+      paymentOptions: params.paymentOptions?.length ? params.paymentOptions : ['Lipa Pole Pole Escrow', 'Pay Full in KSH'],
+      logoUrl: params.logoUrl,
+      bannerUrl: params.bannerUrl,
+      rating: 5.0,
+      reviewCount: 0,
+      status: 'ACTIVE',
+      createdAt: now,
+      updatedAt: now,
+    };
+
     const batch = writeBatch(db);
     batch.set(doc(db, 'shops', id), shop);
     batch.update(doc(db, 'users', params.ownerUid), {
       isSeller: true,
-      updatedAt: nowIso(),
+      updatedAt: now,
     });
     batch.set(doc(db, 'userDirectory', params.ownerUid), { isSeller: true }, { merge: true });
     await batch.commit();
 
     void emitRealtimeEvent({
-      topic: 'market',
+      topic: 'shop',
       event: 'product:updated',
       actorUid: params.ownerUid,
+      targetUids: [params.ownerUid],
       broadcastMarket: true,
-      payload: { shopId: id },
+      payload: { shopId: id, created: true },
     });
 
     return shop;
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `shops/${id}`);
+    if (error instanceof Error && !error.message.includes('permission')) throw error;
+    handleFirestoreError(error, OperationType.CREATE, `shops/${params.ownerUid}`);
   }
 }
 
@@ -3427,12 +3659,18 @@ export async function createSellerProduct(
   product: Omit<Product, 'id' | 'createdAt' | 'rating' | 'reviewCount'>
 ): Promise<Product> {
   const id = `prod_${uidSuffix()}`;
+  const now = nowIso();
   const full: Product = {
     ...product,
     id,
+    activePolepoleCount: 0,
+    pendingEscrowCount: 0,
+    pendingDeliveryCount: 0,
+    openDisputeCount: 0,
     rating: 5.0,
     reviewCount: 0,
-    createdAt: nowIso(),
+    createdAt: now,
+    updatedAt: now,
   };
 
   try {
@@ -3442,12 +3680,56 @@ export async function createSellerProduct(
       event: 'product:updated',
       actorUid: product.ownerUid,
       broadcastMarket: true,
-      payload: { productId: id },
+      payload: { productId: id, status: full.status },
     });
     return full;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `products/${id}`);
   }
+}
+
+async function assertProductUnlockedAndOwned(
+  mode: 'edit' | 'delete',
+  productId: string,
+  actorUid: string
+): Promise<{ product: Product; shopOwnerUid: string }> {
+  const prodSnap = await getDoc(doc(db, 'products', productId));
+  if (!prodSnap.exists()) {
+    throw new Error('Product listing no longer exists.');
+  }
+  const prod = prodSnap.data() as Product;
+  const shopSnap = await getDoc(doc(db, 'shops', prod.shopId));
+  const shopOwnerUid = shopSnap.exists() ? (shopSnap.data() as Shop).ownerUid : prod.ownerUid;
+
+  // Cross-check live orders and disputes linked to this product
+  const ordersSnap = await getDocs(query(collection(db, 'orders'), where('productId', '==', productId)));
+  let liveActive = 0;
+  let liveEscrow = 0;
+  let liveDelivery = 0;
+  let liveDispute = 0;
+  const terminal = new Set(['RELEASED', 'TRADE_REJECTED', 'RESOLVED', 'REFUNDED', 'CLOSED']);
+  ordersSnap.forEach((d) => {
+    const o = d.data() as Order;
+    if (!terminal.has(o.status)) {
+      liveActive += 1;
+      if ((o.escrowBalanceKsh || 0) > 0) liveEscrow += 1;
+      if (PENDING_DELIVERY_STATUSES.has(o.status)) liveDelivery += 1;
+      if (o.status === 'DISPUTED' || o.status === 'UNDER_REVIEW') liveDispute += 1;
+    }
+  });
+
+  const guardPayload = {
+    actorUid,
+    productOwnerUid: prod.ownerUid,
+    shopOwnerUid,
+    activePolepoleCount: Math.max(liveActive, Number(prod.activePolepoleCount || 0)),
+    pendingEscrowCount: Math.max(liveEscrow, Number(prod.pendingEscrowCount || 0)),
+    pendingDeliveryCount: Math.max(liveDelivery, Number(prod.pendingDeliveryCount || 0)),
+    openDisputeCount: Math.max(liveDispute, Number(prod.openDisputeCount || 0)),
+  };
+
+  await validateProductGuardApi(mode, productId, guardPayload);
+  return { product: prod, shopOwnerUid };
 }
 
 export async function updateSellerProduct(
@@ -3457,32 +3739,60 @@ export async function updateSellerProduct(
   actorLabel?: string
 ): Promise<void> {
   try {
+    if (!actorUid) {
+      throw new Error('Authenticated shop owner identity is required to edit this product.');
+    }
     const meta = await fetchClientMeta();
-    await updateDoc(doc(db, 'products', productId), updates);
-    if (actorUid) {
-      await setDoc(doc(db, 'auditLogs', `log_${uidSuffix()}_pe`), {
-        id: `log_${uidSuffix()}_pe`,
+    const { product: verifiedProd } = await assertProductUnlockedAndOwned('edit', productId, actorUid);
+    const now = nowIso();
+
+    await runTransaction(db, async (tx) => {
+      const pRef = doc(db, 'products', productId);
+      const pSnap = await tx.get(pRef);
+      if (!pSnap.exists()) throw new Error('Product not found.');
+      const liveProd = pSnap.data() as Product;
+      if (
+        (liveProd.activePolepoleCount || 0) > 0 ||
+        (liveProd.pendingEscrowCount || 0) > 0 ||
+        (liveProd.pendingDeliveryCount || 0) > 0 ||
+        (liveProd.openDisputeCount || 0) > 0
+      ) {
+        throw new Error(POLEPOLE_LOCK_MESSAGE);
+      }
+
+      const safeUpdates: Partial<Product> = { ...updates, updatedAt: now };
+      delete safeUpdates.activePolepoleCount;
+      delete safeUpdates.pendingEscrowCount;
+      delete safeUpdates.pendingDeliveryCount;
+      delete safeUpdates.openDisputeCount;
+      tx.update(pRef, safeUpdates);
+
+      const logId = `log_${uidSuffix()}_pe`;
+      tx.set(doc(db, 'auditLogs', logId), {
+        id: logId,
         actorUid,
         actorLabel: actorLabel || 'Shop Owner',
         action: 'PRODUCT_EDITED',
         targetType: 'PRODUCT',
         targetId: productId,
-        summary: `Updated product ${productId} (existing buyers retain purchase snapshots).`,
-        previousStatus: 'ACTIVE',
-        newStatus: updates.status || 'ACTIVE',
+        summary: `Updated product "${verifiedProd.name}" (${Object.keys(updates).join(', ')}).`,
+        previousStatus: verifiedProd.status,
+        newStatus: updates.status || verifiedProd.status,
         device: meta.device,
         ip: meta.ip,
-        createdAt: nowIso(),
+        createdAt: now,
       });
-    }
+    });
+
     void emitRealtimeEvent({
       topic: 'market',
       event: 'product:updated',
       actorUid,
       broadcastMarket: true,
-      payload: { productId },
+      payload: { productId, status: updates.status || verifiedProd.status },
     });
   } catch (error) {
+    if (error instanceof Error && !error.message.includes('permission')) throw error;
     handleFirestoreError(error, OperationType.UPDATE, `products/${productId}`);
   }
 }
@@ -3494,23 +3804,45 @@ export async function removeSellerProduct(
 ): Promise<void> {
   try {
     const meta = await fetchClientMeta();
-    await updateDoc(doc(db, 'products', productId), {
-      status: 'REMOVED',
+    const { product: verifiedProd } = await assertProductUnlockedAndOwned('delete', productId, actorUid);
+    const now = nowIso();
+
+    await runTransaction(db, async (tx) => {
+      const pRef = doc(db, 'products', productId);
+      const pSnap = await tx.get(pRef);
+      if (!pSnap.exists()) throw new Error('Product not found.');
+      const liveProd = pSnap.data() as Product;
+      if (
+        (liveProd.activePolepoleCount || 0) > 0 ||
+        (liveProd.pendingEscrowCount || 0) > 0 ||
+        (liveProd.pendingDeliveryCount || 0) > 0 ||
+        (liveProd.openDisputeCount || 0) > 0
+      ) {
+        throw new Error(POLEPOLE_LOCK_MESSAGE);
+      }
+
+      tx.update(pRef, {
+        status: 'REMOVED',
+        updatedAt: now,
+      });
+
+      const logId = `log_${uidSuffix()}_pr`;
+      tx.set(doc(db, 'auditLogs', logId), {
+        id: logId,
+        actorUid,
+        actorLabel,
+        action: 'PRODUCT_REMOVED',
+        targetType: 'PRODUCT',
+        targetId: productId,
+        summary: `Removed unlocked product "${verifiedProd.name}" from shop catalog.`,
+        previousStatus: verifiedProd.status,
+        newStatus: 'REMOVED',
+        device: meta.device,
+        ip: meta.ip,
+        createdAt: now,
+      });
     });
-    await setDoc(doc(db, 'auditLogs', `log_${uidSuffix()}_pr`), {
-      id: `log_${uidSuffix()}_pr`,
-      actorUid,
-      actorLabel,
-      action: 'PRODUCT_REMOVED',
-      targetType: 'PRODUCT',
-      targetId: productId,
-      summary: `Removed product ${productId} from marketplace; existing installment orders preserved via productSnapshot.`,
-      previousStatus: 'ACTIVE',
-      newStatus: 'REMOVED',
-      device: meta.device,
-      ip: meta.ip,
-      createdAt: nowIso(),
-    });
+
     void emitRealtimeEvent({
       topic: 'market',
       event: 'product:updated',
@@ -3519,7 +3851,316 @@ export async function removeSellerProduct(
       payload: { productId, status: 'REMOVED' },
     });
   } catch (error) {
+    if (error instanceof Error && !error.message.includes('permission')) throw error;
     handleFirestoreError(error, OperationType.UPDATE, `products/${productId}`);
+  }
+}
+
+export async function deleteSellerProduct(
+  productId: string,
+  actorUid: string,
+  actorLabel: string
+): Promise<void> {
+  try {
+    const meta = await fetchClientMeta();
+    const { product: verifiedProd } = await assertProductUnlockedAndOwned('delete', productId, actorUid);
+    const now = nowIso();
+
+    await runTransaction(db, async (tx) => {
+      const pRef = doc(db, 'products', productId);
+      const pSnap = await tx.get(pRef);
+      if (!pSnap.exists()) throw new Error('Product not found.');
+      const liveProd = pSnap.data() as Product;
+      if (
+        (liveProd.activePolepoleCount || 0) > 0 ||
+        (liveProd.pendingEscrowCount || 0) > 0 ||
+        (liveProd.pendingDeliveryCount || 0) > 0 ||
+        (liveProd.openDisputeCount || 0) > 0
+      ) {
+        throw new Error(POLEPOLE_LOCK_MESSAGE);
+      }
+
+      tx.delete(pRef);
+
+      const logId = `log_${uidSuffix()}_pd`;
+      tx.set(doc(db, 'auditLogs', logId), {
+        id: logId,
+        actorUid,
+        actorLabel,
+        action: 'PRODUCT_DELETED',
+        targetType: 'PRODUCT',
+        targetId: productId,
+        summary: `Permanently deleted unlocked product "${verifiedProd.name}" (zero active Polepole contracts).`,
+        previousStatus: verifiedProd.status,
+        newStatus: 'DELETED',
+        device: meta.device,
+        ip: meta.ip,
+        createdAt: now,
+      });
+    });
+
+    void emitRealtimeEvent({
+      topic: 'market',
+      event: 'product:updated',
+      actorUid,
+      broadcastMarket: true,
+      payload: { productId, status: 'DELETED' },
+    });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('permission')) throw error;
+    handleFirestoreError(error, OperationType.DELETE, `products/${productId}`);
+  }
+}
+
+export async function updateSellerShop(
+  shopId: string,
+  updates: Partial<Shop>,
+  actorUid: string,
+  actorLabel: string
+): Promise<void> {
+  try {
+    const meta = await fetchClientMeta();
+    const now = nowIso();
+    const shopRef = doc(db, 'shops', shopId);
+    const snap = await getDoc(shopRef);
+    if (!snap.exists()) throw new Error('Shop not found.');
+    const existingShop = snap.data() as Shop;
+
+    const allowed: Partial<Shop> = { updatedAt: now };
+    if (updates.name !== undefined) allowed.name = updates.name.trim();
+    if (updates.description !== undefined) allowed.description = updates.description.trim();
+    if (updates.shopCategory !== undefined) allowed.shopCategory = updates.shopCategory;
+    if (updates.county !== undefined) allowed.county = updates.county;
+    if (updates.town !== undefined) allowed.town = updates.town.trim();
+    if (updates.address !== undefined) allowed.address = updates.address.trim();
+    if (updates.phone !== undefined) allowed.phone = updates.phone.trim();
+    if (updates.email !== undefined) allowed.email = updates.email.trim();
+    if (updates.businessHours !== undefined) allowed.businessHours = updates.businessHours.trim();
+    if (updates.deliveryOptions !== undefined) allowed.deliveryOptions = updates.deliveryOptions;
+    if (updates.paymentOptions !== undefined) allowed.paymentOptions = updates.paymentOptions;
+    if (updates.logoUrl !== undefined) allowed.logoUrl = updates.logoUrl;
+    if (updates.bannerUrl !== undefined) allowed.bannerUrl = updates.bannerUrl;
+
+    const batch = writeBatch(db);
+    batch.update(shopRef, allowed);
+    const logId = `log_${uidSuffix()}_se`;
+    batch.set(doc(db, 'auditLogs', logId), {
+      id: logId,
+      actorUid,
+      actorLabel,
+      action: 'SHOP_UPDATED',
+      targetType: 'SHOP',
+      targetId: shopId,
+      summary: `Updated shop "${existingShop.name}" details.`,
+      previousStatus: existingShop.status,
+      newStatus: existingShop.status,
+      device: meta.device,
+      ip: meta.ip,
+      createdAt: now,
+    });
+    await batch.commit();
+
+    void emitRealtimeEvent({
+      topic: 'shop',
+      event: 'product:updated',
+      actorUid,
+      broadcastMarket: true,
+      payload: { shopId, updated: true },
+    });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('permission')) throw error;
+    handleFirestoreError(error, OperationType.UPDATE, `shops/${shopId}`);
+  }
+}
+
+export async function adminSetShopStatus(
+  adminUid: string,
+  adminLabel: string,
+  shopId: string,
+  status: 'ACTIVE' | 'SUSPENDED'
+): Promise<void> {
+  try {
+    const meta = await fetchClientMeta();
+    const now = nowIso();
+    const shopRef = doc(db, 'shops', shopId);
+    const snap = await getDoc(shopRef);
+    if (!snap.exists()) throw new Error('Shop not found.');
+    const shop = snap.data() as Shop;
+
+    const batch = writeBatch(db);
+    batch.update(shopRef, { status, updatedAt: now });
+    const logId = `log_${uidSuffix()}_ass`;
+    batch.set(doc(db, 'auditLogs', logId), {
+      id: logId,
+      actorUid: adminUid,
+      actorLabel: adminLabel,
+      action: status === 'SUSPENDED' ? 'ADMIN_SHOP_SUSPENDED' : 'ADMIN_SHOP_ACTIVATED',
+      targetType: 'SHOP',
+      targetId: shopId,
+      summary: `Admin set shop "${shop.name}" status to ${status}.`,
+      previousStatus: shop.status,
+      newStatus: status,
+      device: meta.device,
+      ip: meta.ip,
+      createdAt: now,
+    });
+    await batch.commit();
+
+    void emitRealtimeEvent({
+      topic: 'shop',
+      event: 'product:updated',
+      actorUid: adminUid,
+      broadcastMarket: true,
+      payload: { shopId, status },
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `shops/${shopId}`);
+  }
+}
+
+export async function adminDeleteShop(
+  adminUid: string,
+  adminLabel: string,
+  shopId: string
+): Promise<void> {
+  try {
+    const meta = await fetchClientMeta();
+    const now = nowIso();
+    const shopRef = doc(db, 'shops', shopId);
+    const snap = await getDoc(shopRef);
+    if (!snap.exists()) throw new Error('Shop not found.');
+    const shop = snap.data() as Shop;
+
+    // Also suspend any products still linked to this shop so they leave the public marketplace
+    const prodSnap = await getDocs(query(collection(db, 'products'), where('shopId', '==', shopId)));
+    const batch = writeBatch(db);
+    prodSnap.forEach((d) => {
+      batch.update(d.ref, { status: 'REMOVED', updatedAt: now });
+    });
+    batch.delete(shopRef);
+
+    const logId = `log_${uidSuffix()}_asd`;
+    batch.set(doc(db, 'auditLogs', logId), {
+      id: logId,
+      actorUid: adminUid,
+      actorLabel: adminLabel,
+      action: 'ADMIN_SHOP_DELETED',
+      targetType: 'SHOP',
+      targetId: shopId,
+      summary: `Admin removed shop "${shop.name}" and delisted ${prodSnap.size} linked products.`,
+      previousStatus: shop.status,
+      newStatus: 'DELETED',
+      device: meta.device,
+      ip: meta.ip,
+      createdAt: now,
+    });
+    await batch.commit();
+
+    void emitRealtimeEvent({
+      topic: 'shop',
+      event: 'product:updated',
+      actorUid: adminUid,
+      broadcastMarket: true,
+      payload: { shopId, deleted: true },
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `shops/${shopId}`);
+  }
+}
+
+export async function adminModerateProduct(
+  adminUid: string,
+  adminLabel: string,
+  productId: string,
+  action: 'SUSPEND' | 'RESTORE' | 'DELETE'
+): Promise<void> {
+  try {
+    const meta = await fetchClientMeta();
+    const now = nowIso();
+    const prodRef = doc(db, 'products', productId);
+    const snap = await getDoc(prodRef);
+    if (!snap.exists()) throw new Error('Product not found.');
+    const prod = snap.data() as Product;
+
+    const batch = writeBatch(db);
+    let nextStatus = prod.status;
+    if (action === 'DELETE') {
+      batch.delete(prodRef);
+      nextStatus = 'REMOVED';
+    } else if (action === 'SUSPEND') {
+      nextStatus = 'SUSPENDED';
+      batch.update(prodRef, { status: 'SUSPENDED', updatedAt: now });
+    } else {
+      nextStatus = prod.quantity > 0 ? 'ACTIVE' : 'OUT_OF_STOCK';
+      batch.update(prodRef, { status: nextStatus, updatedAt: now });
+    }
+
+    const logId = `log_${uidSuffix()}_amp`;
+    batch.set(doc(db, 'auditLogs', logId), {
+      id: logId,
+      actorUid: adminUid,
+      actorLabel: adminLabel,
+      action: `ADMIN_PRODUCT_${action}`,
+      targetType: 'PRODUCT',
+      targetId: productId,
+      summary: `Admin executed ${action} on product "${prod.name}".`,
+      previousStatus: prod.status,
+      newStatus: nextStatus,
+      device: meta.device,
+      ip: meta.ip,
+      createdAt: now,
+    });
+    await batch.commit();
+
+    void emitRealtimeEvent({
+      topic: 'market',
+      event: 'product:updated',
+      actorUid: adminUid,
+      broadcastMarket: true,
+      payload: { productId, status: action === 'DELETE' ? 'DELETED' : nextStatus },
+    });
+  } catch (error) {
+    handleFirestoreError(error, action === 'DELETE' ? OperationType.DELETE : OperationType.UPDATE, `products/${productId}`);
+  }
+}
+
+export async function adminSetUserStatus(
+  adminUid: string,
+  adminLabel: string,
+  targetUid: string,
+  status: 'ACTIVE' | 'SUSPENDED'
+): Promise<void> {
+  if (targetUid === adminUid) {
+    throw new Error('Administrators cannot suspend their own account.');
+  }
+  try {
+    const meta = await fetchClientMeta();
+    const now = nowIso();
+    const userRef = doc(db, 'users', targetUid);
+    const snap = await getDoc(userRef);
+    if (!snap.exists()) throw new Error('User not found.');
+    const user = snap.data() as UserProfile;
+
+    const batch = writeBatch(db);
+    batch.update(userRef, { status, updatedAt: now });
+    const logId = `log_${uidSuffix()}_aus`;
+    batch.set(doc(db, 'auditLogs', logId), {
+      id: logId,
+      actorUid: adminUid,
+      actorLabel: adminLabel,
+      action: status === 'SUSPENDED' ? 'ADMIN_USER_SUSPENDED' : 'ADMIN_USER_ACTIVATED',
+      targetType: 'USER',
+      targetId: targetUid,
+      summary: `Admin set user "${user.fullName}" (${user.email}) status to ${status}.`,
+      previousStatus: user.status,
+      newStatus: status,
+      device: meta.device,
+      ip: meta.ip,
+      createdAt: now,
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${targetUid}`);
   }
 }
 

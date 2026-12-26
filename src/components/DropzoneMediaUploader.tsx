@@ -1,5 +1,6 @@
 import React, { useCallback, useState } from 'react';
 import { useDropzone } from 'react-dropzone';
+import imageCompression from 'browser-image-compression';
 import { Upload, X, CheckCircle2 } from 'lucide-react';
 
 export interface ProcessedMediaVariant {
@@ -61,10 +62,15 @@ export const DropzoneMediaUploader: React.FC<Props> = ({
           if (file.size > 10 * 1024 * 1024) {
             throw new Error(`${file.name} exceeds 10MB upload limit.`);
           }
+          const compressedFile = await imageCompression(file, {
+            maxSizeMB: 0.45,
+            maxWidthOrHeight: 1200,
+            useWebWorker: true,
+          }).catch(() => file);
           const [thumb, medium, large] = await Promise.all([
-            resizeImageToDataUrl(file, 320, 0.72),
-            resizeImageToDataUrl(file, 720, 0.8),
-            resizeImageToDataUrl(file, 1200, 0.86),
+            resizeImageToDataUrl(compressedFile, 320, 0.72),
+            resizeImageToDataUrl(compressedFile, 720, 0.78),
+            resizeImageToDataUrl(compressedFile, 1200, 0.84),
           ]);
           const approxBytes = Math.round((medium.length * 3) / 4);
           next.push({

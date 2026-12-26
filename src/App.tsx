@@ -20,11 +20,10 @@ import {
   ensureUserAccount,
   initializePlatformCatalogOnce,
   isBootstrapAdminEmail,
+  purgeLegacyDemoRecordsOnce,
 } from './lib/malipoEngine';
 import {
-  buildSeedProducts,
   buildSeedProviderAndFunds,
-  buildSeedShops,
   INITIAL_CATEGORIES,
 } from './data/kenyaCatalog';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -83,9 +82,63 @@ export default function App() {
 
   // Live Firestore collections
   const [categories, setCategories] = useState<Category[]>(INITIAL_CATEGORIES);
-  const [shops, setShops] = useState<Shop[]>(() => buildSeedShops('seed_admin'));
-  const [products, setProducts] = useState<Product[]>(() => buildSeedProducts('seed_admin'));
+  const [publicShops, setPublicShops] = useState<Shop[]>([]);
+  const [ownerShops, setOwnerShops] = useState<Shop[]>([]);
+  const [adminShops, setAdminShops] = useState<Shop[]>([]);
+  const [publicProducts, setPublicProducts] = useState<Product[]>([]);
+  const [ownerProducts, setOwnerProducts] = useState<Product[]>([]);
+  const [adminProducts, setAdminProducts] = useState<Product[]>([]);
+  const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(true);
   const [funds, setFunds] = useState<EscrowFund[]>(() => buildSeedProviderAndFunds('seed_admin').funds);
+
+  const shops = useMemo(() => {
+    const merged = new Map<string, Shop>();
+    publicShops.forEach((s) => merged.set(s.id, s));
+    ownerShops.forEach((s) => merged.set(s.id, s));
+    return Array.from(merged.values());
+  }, [publicShops, ownerShops]);
+
+  const products = useMemo(() => {
+    const merged = new Map<string, Product>();
+    publicProducts.forEach((p) => merged.set(p.id, p));
+    ownerProducts.forEach((p) => merged.set(p.id, p));
+    return Array.from(merged.values());
+  }, [publicProducts, ownerProducts]);
+
+  const handleShopCreated = (shop: Shop) => {
+    setOwnerShops((prev) => [shop, ...prev.filter((s) => s.id !== shop.id)]);
+    setPublicShops((prev) => [shop, ...prev.filter((s) => s.id !== shop.id)]);
+    void queryClient.invalidateQueries({ queryKey: ['market-catalog'] });
+  };
+
+  const handleOptimisticProductAdd = (product: Product) => {
+    setOwnerProducts((prev) => [product, ...prev.filter((p) => p.id !== product.id)]);
+    if (product.status === 'ACTIVE' || product.status === 'OUT_OF_STOCK') {
+      setPublicProducts((prev) => [product, ...prev.filter((p) => p.id !== product.id)]);
+    }
+    void queryClient.invalidateQueries({ queryKey: ['market-catalog'] });
+  };
+
+  const handleOptimisticProductUpdate = (productId: string, patch: Partial<Product>) => {
+    setOwnerProducts((prev) =>
+      prev.map((p) => (p.id === productId ? { ...p, ...patch } : p))
+    );
+    setPublicProducts((prev) => {
+      const updated = prev.map((p) => (p.id === productId ? { ...p, ...patch } : p));
+      if (patch.status && !['ACTIVE', 'OUT_OF_STOCK'].includes(patch.status)) {
+        return updated.filter((p) => p.id !== productId);
+      }
+      return updated;
+    });
+    void queryClient.invalidateQueries({ queryKey: ['market-catalog'] });
+  };
+
+  const handleOptimisticProductDelete = (productId: string) => {
+    setOwnerProducts((prev) => prev.filter((p) => p.id !== productId));
+    setPublicProducts((prev) => prev.filter((p) => p.id !== productId));
+    void queryClient.invalidateQueries({ queryKey: ['market-catalog'] });
+  };
   const [reviews, setReviews] = useState<ReviewItem[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [disputes, setDisputes] = useState<DisputeCase[]>([]);
@@ -133,7 +186,13 @@ export default function App() {
         if (adminFlag) {
           const seeded = await initializePlatformCatalogOnce(user);
           if (seeded) {
-            toast.success('Malipo Market catalog and KSH treasury initialized');
+            toast.success('Malipo Market categories and KSH treasury initialized');
+          }
+          const purged = await purgeLegacyDemoRecordsOnce(user);
+          if (purged.deletedShops > 0 || purged.deletedProducts > 0) {
+            toast.success(
+              `Removed ${purged.deletedShops} legacy demo shops and ${purged.deletedProducts} demo products`
+            );
           }
         }
       } catch (err) {
@@ -167,6 +226,7 @@ export default function App() {
     const handleSync = (payload: { channel?: string; summary?: string }) => {
       recordSyncEvent(payload?.channel || 'malipo:sync');
       void queryClient.invalidateQueries({ queryKey: ['stream-events'] });
+      void queryClient.invalidateQueries({ queryKey: ['market-catalog'] });
     };
 
     socket.on('connect', handleConnect);
@@ -177,6 +237,7 @@ export default function App() {
     socket.on('dispute:updated', handleSync);
     socket.on('wallet:updated', handleSync);
     socket.on('product:updated', handleSync);
+    socket.on('polepole:updated', handleSync);
 
     if (socket.connected) {
       handleConnect();
@@ -191,6 +252,7 @@ export default function App() {
       socket.off('dispute:updated', handleSync);
       socket.off('wallet:updated', handleSync);
       socket.off('product:updated', handleSync);
+      socket.off('polepole:updated', handleSync);
     };
   }, [profile?.uid, isAdmin, myShopIds, myProvider?.uid, queryClient, recordSyncEvent, setSocketConnected]);
 
@@ -206,24 +268,38 @@ export default function App() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'categories')
     );
 
+    let shopsLoaded = false;
+    let productsLoaded = false;
+    const markLoaded = () => {
+      if (shopsLoaded && productsLoaded) setCatalogLoading(false);
+    };
+
     const unsubShops = onSnapshot(
-      query(collection(db, 'shops'), where('status', '==', 'ACTIVE'), limit(50)),
+      query(collection(db, 'shops'), where('status', '==', 'ACTIVE'), limit(100)),
       (snap) => {
-        if (!snap.empty) {
-          setShops(snap.docs.map((d) => d.data() as Shop));
-        }
+        setPublicShops(snap.docs.map((d) => d.data() as Shop));
+        shopsLoaded = true;
+        markLoaded();
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'shops')
+      (err) => {
+        shopsLoaded = true;
+        markLoaded();
+        handleFirestoreError(err, OperationType.LIST, 'shops');
+      }
     );
 
     const unsubProducts = onSnapshot(
-      query(collection(db, 'products'), where('status', 'in', ['ACTIVE', 'OUT_OF_STOCK']), limit(100)),
+      query(collection(db, 'products'), where('status', 'in', ['ACTIVE', 'OUT_OF_STOCK']), limit(150)),
       (snap) => {
-        if (!snap.empty) {
-          setProducts(snap.docs.map((d) => d.data() as Product));
-        }
+        setPublicProducts(snap.docs.map((d) => d.data() as Product));
+        productsLoaded = true;
+        markLoaded();
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'products')
+      (err) => {
+        productsLoaded = true;
+        markLoaded();
+        handleFirestoreError(err, OperationType.LIST, 'products');
+      }
     );
 
     const unsubFunds = onSnapshot(
@@ -275,11 +351,37 @@ export default function App() {
       setAuditLogs([]);
       setNotifications([]);
       setWishlist([]);
+      setOwnerShops([]);
+      setOwnerProducts([]);
+      setAdminShops([]);
+      setAdminProducts([]);
+      setAllUsers([]);
       return;
     }
 
     const uid = firebaseUser.uid;
     const unsubs: (() => void)[] = [];
+
+    // Owner-scoped shops and products (so DRAFT / HIDDEN / newly created items appear immediately)
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'shops'), where('ownerUid', '==', uid), limit(10)),
+        (snap) => {
+          setOwnerShops(snap.docs.map((d) => d.data() as Shop));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'shops')
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'products'), where('ownerUid', '==', uid), limit(120)),
+        (snap) => {
+          setOwnerProducts(snap.docs.map((d) => d.data() as Product));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'products')
+      )
+    );
 
     unsubs.push(
       onSnapshot(
@@ -312,6 +414,27 @@ export default function App() {
     );
 
     if (isAdmin) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'shops'), limit(200)),
+          (snap) => setAdminShops(snap.docs.map((d) => d.data() as Shop)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'shops')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'products'), limit(300)),
+          (snap) => setAdminProducts(snap.docs.map((d) => d.data() as Product)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'products')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'users'), limit(200)),
+          (snap) => setAllUsers(snap.docs.map((d) => d.data() as UserProfile)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+        )
+      );
       unsubs.push(
         onSnapshot(
           query(collection(db, 'orders'), limit(120)),
@@ -639,7 +762,9 @@ export default function App() {
               shop={shops.find((s) => s.id === selectedProduct.shopId)}
               reviews={reviews}
               relatedProducts={products.filter(
-                (p) => p.id !== selectedProduct.id && p.status !== 'REMOVED'
+                (p) =>
+                  p.id !== selectedProduct.id &&
+                  ['ACTIVE', 'OUT_OF_STOCK'].includes(p.status)
               )}
               isWishlisted={wishlist.some((w) => w.productId === selectedProduct.id)}
               profile={profile}
@@ -658,11 +783,20 @@ export default function App() {
               products={products}
               shops={shops}
               categories={categories}
+              profile={profile}
+              orders={orders}
+              disputes={disputes}
+              loading={catalogLoading}
               selectedShopId={selectedShopId}
               onSelectShop={(id) => setSelectedShopId(id)}
               onSelectProduct={(p) => setSelectedProduct(p)}
               onBuyPolePole={(p, mode) => setBuyModalState({ product: p, mode })}
-              onOpenEscrow={() => navigate('escrow')}
+              onOpenSellerHub={() => navigate('seller')}
+              onRequireAuth={() => setAuthModalOpen(true)}
+              onShopCreated={handleShopCreated}
+              onOptimisticProductAdd={handleOptimisticProductAdd}
+              onOptimisticProductUpdate={handleOptimisticProductUpdate}
+              onOptimisticProductDelete={handleOptimisticProductDelete}
             />
           ) : route === 'orders' ? (
             <OrdersEscrowView
@@ -703,8 +837,12 @@ export default function App() {
               shops={shops}
               products={products}
               orders={orders}
+              disputes={disputes}
               categories={categories}
               onRequireAuth={() => setAuthModalOpen(true)}
+              onShopCreated={handleShopCreated}
+              onOptimisticProductUpdate={handleOptimisticProductUpdate}
+              onOptimisticProductDelete={handleOptimisticProductDelete}
             />
           ) : route === 'treasury' ? (
             <TreasuryAdminView
@@ -712,13 +850,18 @@ export default function App() {
               profile={profile}
               monetary={monetary}
               providers={allProviders}
+              allShops={isAdmin ? adminShops : []}
+              allProducts={isAdmin ? adminProducts : []}
+              allUsers={isAdmin ? allUsers : []}
               orders={orders}
               disputes={disputes}
               escrowTxs={escrowTxs}
               transactions={ledgerTxs}
               auditLogs={auditLogs}
-              usersCount={1}
-              productsCount={products.filter((p) => p.status !== 'REMOVED').length}
+              usersCount={allUsers.length || (profile ? 1 : 0)}
+              productsCount={
+                (isAdmin ? adminProducts : products).filter((p) => p.status !== 'REMOVED').length
+              }
             />
           ) : (
             <ProfileNotificationsView

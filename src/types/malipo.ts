@@ -120,18 +120,22 @@ export interface Shop {
   ownerName?: string;
   name: string;
   description?: string;
+  shopCategory?: string;
   county: string;
   town: string;
   address: string;
   phone?: string;
   email?: string;
   businessHours?: string;
+  deliveryOptions?: string[];
+  paymentOptions?: string[];
   logoUrl?: string;
   bannerUrl?: string;
   rating?: number;
   reviewCount?: number;
   status: 'ACTIVE' | 'SUSPENDED';
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface Product {
@@ -142,6 +146,7 @@ export interface Product {
   name: string;
   description?: string;
   priceKsh: number;
+  discountPercent?: number;
   category: string;
   subcategory?: string;
   brand?: string;
@@ -150,21 +155,28 @@ export interface Product {
   quantity: number;
   sku?: string;
   warranty?: string;
+  specifications?: string;
   deliveryInfo?: string;
   deliveryFeeKsh?: number;
   deliveryRegions?: string[];
   county?: string;
   town?: string;
   images?: string[];
+  videos?: string[];
   featured?: boolean;
   trending?: boolean;
   lipaPolePoleEnabled?: boolean;
   minDepositPercent?: number;
   installmentTermsSummary?: string;
+  activePolepoleCount?: number;
+  pendingEscrowCount?: number;
+  pendingDeliveryCount?: number;
+  openDisputeCount?: number;
   rating?: number;
   reviewCount?: number;
-  status: 'ACTIVE' | 'OUT_OF_STOCK' | 'SUSPENDED' | 'REMOVED';
+  status: 'ACTIVE' | 'OUT_OF_STOCK' | 'DRAFT' | 'HIDDEN' | 'SUSPENDED' | 'REMOVED';
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface ProductSnapshot {

@@ -17,13 +17,17 @@ import {
   ResponsiveContainer,
   CartesianGrid,
 } from 'recharts';
-import { CheckCircle2, XCircle, ShieldAlert, RefreshCw, FileText } from 'lucide-react';
+import { CheckCircle2, XCircle, ShieldAlert, RefreshCw, FileText, Store, Package, Users, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { formatKsh, PLATFORM_CAP_KSH, toDecimal } from '../lib/money';
 import {
+  adminDeleteShop,
+  adminModerateProduct,
   adminResolveEscrowFundDispute,
   adminResolveOrderDispute,
   adminReviewProvider,
+  adminSetShopStatus,
+  adminSetUserStatus,
 } from '../lib/malipoEngine';
 import { DisputeDossierModal } from './DisputeDossierModal';
 import type {
@@ -34,6 +38,8 @@ import type {
   LedgerTransaction,
   Order,
   PlatformMonetaryState,
+  Product,
+  Shop,
   UserProfile,
 } from '../types/malipo';
 
@@ -42,6 +48,9 @@ interface Props {
   profile: UserProfile | null;
   monetary: PlatformMonetaryState | null;
   providers: EscrowProvider[];
+  allShops?: Shop[];
+  allProducts?: Product[];
+  allUsers?: UserProfile[];
   orders: Order[];
   disputes: DisputeCase[];
   escrowTxs: EscrowTransaction[];
@@ -58,6 +67,9 @@ export const TreasuryAdminView: React.FC<Props> = ({
   profile,
   monetary,
   providers,
+  allShops = [],
+  allProducts = [],
+  allUsers = [],
   orders,
   disputes,
   escrowTxs,
@@ -280,6 +292,58 @@ export const TreasuryAdminView: React.FC<Props> = ({
       toast.success(`FloatLink escrow dispute resolved (${txCode})`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to resolve dispute');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleShopStatus = async (shop: Shop, nextStatus: 'ACTIVE' | 'SUSPENDED') => {
+    if (!profile) return;
+    setBusyId(shop.id);
+    try {
+      await adminSetShopStatus(profile.uid, profile.fullName, shop.id, nextStatus);
+      toast.success(`Shop "${shop.name}" set to ${nextStatus}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update shop status');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeleteShop = async (shop: Shop) => {
+    if (!profile) return;
+    setBusyId(shop.id);
+    try {
+      await adminDeleteShop(profile.uid, profile.fullName, shop.id);
+      toast.success(`Shop "${shop.name}" removed`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to delete shop');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleModerateProduct = async (product: Product, action: 'SUSPEND' | 'RESTORE' | 'DELETE') => {
+    if (!profile) return;
+    setBusyId(product.id);
+    try {
+      await adminModerateProduct(profile.uid, profile.fullName, product.id, action);
+      toast.success(`Product "${product.name}" ${action.toLowerCase()}ed`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to moderate product');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleUserStatus = async (user: UserProfile, nextStatus: 'ACTIVE' | 'SUSPENDED') => {
+    if (!profile) return;
+    setBusyId(user.uid);
+    try {
+      await adminSetUserStatus(profile.uid, profile.fullName, user.uid, nextStatus);
+      toast.success(`User "${user.fullName}" set to ${nextStatus}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update user status');
     } finally {
       setBusyId(null);
     }
@@ -593,6 +657,200 @@ export const TreasuryAdminView: React.FC<Props> = ({
                 ))
               )}
             </div>
+          </div>
+
+          {/* Registered Shops Moderation */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <Store className="w-4 h-4 text-emerald-700" />
+              <h3 className="text-base font-semibold text-slate-900">
+                Registered Shops ({allShops.length})
+              </h3>
+            </div>
+            {allShops.length === 0 ? (
+              <p className="text-xs text-slate-500">No shops registered yet.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th className="py-2.5 px-3">Shop</th>
+                      <th className="py-2.5 px-3">Owner</th>
+                      <th className="py-2.5 px-3">Location</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {allShops.map((shop) => (
+                      <tr key={shop.id}>
+                        <td className="py-2.5 px-3 font-medium text-slate-900">{shop.name}</td>
+                        <td className="py-2.5 px-3 text-slate-600">{shop.ownerName || shop.ownerUid}</td>
+                        <td className="py-2.5 px-3 text-slate-600">{shop.town}, {shop.county}</td>
+                        <td className="py-2.5 px-3">
+                          <span className={shop.status === 'ACTIVE' ? 'text-emerald-700 font-medium' : 'text-red-600 font-medium'}>
+                            {shop.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busyId === shop.id}
+                              onClick={() => handleShopStatus(shop, shop.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE')}
+                              className="px-2.5 py-1 border border-slate-200 rounded-md text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                            >
+                              {shop.status === 'ACTIVE' ? 'Suspend' : 'Activate'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === shop.id}
+                              onClick={() => handleDeleteShop(shop)}
+                              className="px-2.5 py-1 border border-red-200 rounded-md text-red-600 hover:bg-red-50 inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Remove
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* All Product Listings Moderation */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <Package className="w-4 h-4 text-emerald-700" />
+              <h3 className="text-base font-semibold text-slate-900">
+                All Product Listings ({allProducts.length})
+              </h3>
+            </div>
+            {allProducts.length === 0 ? (
+              <p className="text-xs text-slate-500">No product listings uploaded yet.</p>
+            ) : (
+              <div className="overflow-x-auto max-h-96">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200 sticky top-0">
+                    <tr>
+                      <th className="py-2.5 px-3">Product</th>
+                      <th className="py-2.5 px-3">Shop</th>
+                      <th className="py-2.5 px-3 text-right">Price</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {allProducts.map((prod) => (
+                      <tr key={prod.id}>
+                        <td className="py-2.5 px-3 font-medium text-slate-900">{prod.name}</td>
+                        <td className="py-2.5 px-3 text-slate-600">{prod.shopName || prod.shopId}</td>
+                        <td className="py-2.5 px-3 text-right font-mono-num">{formatKsh(prod.priceKsh)}</td>
+                        <td className="py-2.5 px-3">
+                          <span className={prod.status === 'ACTIVE' ? 'text-emerald-700 font-medium' : prod.status === 'SUSPENDED' || prod.status === 'REMOVED' ? 'text-red-600 font-medium' : 'text-slate-600 font-medium'}>
+                            {prod.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            {prod.status === 'SUSPENDED' || prod.status === 'REMOVED' ? (
+                              <button
+                                type="button"
+                                disabled={busyId === prod.id}
+                                onClick={() => handleModerateProduct(prod, 'RESTORE')}
+                                className="px-2.5 py-1 border border-slate-200 rounded-md text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                              >
+                                Restore
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busyId === prod.id}
+                                onClick={() => handleModerateProduct(prod, 'SUSPEND')}
+                                className="px-2.5 py-1 border border-slate-200 rounded-md text-amber-700 hover:bg-amber-50 disabled:opacity-50"
+                              >
+                                Suspend
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busyId === prod.id}
+                              onClick={() => handleModerateProduct(prod, 'DELETE')}
+                              className="px-2.5 py-1 border border-red-200 rounded-md text-red-600 hover:bg-red-50 inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Registered Users Management */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-emerald-700" />
+              <h3 className="text-base font-semibold text-slate-900">
+                Registered Users ({allUsers.length})
+              </h3>
+            </div>
+            {allUsers.length === 0 ? (
+              <p className="text-xs text-slate-500">No user profiles loaded.</p>
+            ) : (
+              <div className="overflow-x-auto max-h-96">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200 sticky top-0">
+                    <tr>
+                      <th className="py-2.5 px-3">User</th>
+                      <th className="py-2.5 px-3">Email</th>
+                      <th className="py-2.5 px-3">Role / Flags</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {allUsers.map((u) => (
+                      <tr key={u.uid}>
+                        <td className="py-2.5 px-3 font-medium text-slate-900">{u.fullName}</td>
+                        <td className="py-2.5 px-3 text-slate-600">{u.email}</td>
+                        <td className="py-2.5 px-3 text-slate-600">
+                          {u.role}
+                          {u.isSeller ? ' · Seller' : ''}
+                          {u.isProvider ? ' · Provider' : ''}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span className={u.status === 'ACTIVE' ? 'text-emerald-700 font-medium' : 'text-red-600 font-medium'}>
+                            {u.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          {u.uid !== profile?.uid ? (
+                            <button
+                              type="button"
+                              disabled={busyId === u.uid}
+                              onClick={() => handleUserStatus(u, u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE')}
+                              className="px-2.5 py-1 border border-slate-200 rounded-md text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                            >
+                              {u.status === 'ACTIVE' ? 'Suspend' : 'Activate'}
+                            </button>
+                          ) : (
+                            <span className="text-slate-400">You</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           {/* Immutable Forensic Audit Logs (TanStack Table + Virtual) */}

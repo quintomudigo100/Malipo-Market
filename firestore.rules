@@ -109,7 +109,7 @@ service cloud.firestore {
 
     function isValidShop(data) {
       return data.keys().hasAll(['id', 'ownerUid', 'name', 'county', 'town', 'address', 'status']) &&
-        data.keys().hasOnly(['id', 'ownerUid', 'ownerName', 'name', 'description', 'county', 'town', 'address', 'phone', 'email', 'businessHours', 'logoUrl', 'bannerUrl', 'rating', 'reviewCount', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'ownerUid', 'ownerName', 'name', 'description', 'shopCategory', 'county', 'town', 'address', 'phone', 'email', 'businessHours', 'deliveryOptions', 'paymentOptions', 'logoUrl', 'bannerUrl', 'rating', 'reviewCount', 'status', 'createdAt', 'updatedAt']) &&
         isStr(data.id, 64) &&
         isStr(data.ownerUid, 128) &&
         isStr(data.name, 120) &&
@@ -118,25 +118,36 @@ service cloud.firestore {
         isStr(data.address, 200) &&
         isOptStr(data, 'ownerName', 120) &&
         isOptStr(data, 'description', 1500) &&
+        isOptStr(data, 'shopCategory', 80) &&
         isOptStr(data, 'phone', 32) &&
         isOptStr(data, 'email', 160) &&
         isOptStr(data, 'businessHours', 120) &&
-        isOptStr(data, 'logoUrl', 512) &&
-        isOptStr(data, 'bannerUrl', 512) &&
+        (!('deliveryOptions' in data) || (data.deliveryOptions is list && data.deliveryOptions.size() <= 12)) &&
+        (!('paymentOptions' in data) || (data.paymentOptions is list && data.paymentOptions.size() <= 12)) &&
+        isOptStr(data, 'logoUrl', 250000) &&
+        isOptStr(data, 'bannerUrl', 250000) &&
         data.status in ['ACTIVE', 'SUSPENDED'];
+    }
+
+    function isProductUnlocked(data) {
+      return (!('activePolepoleCount' in data) || data.activePolepoleCount == 0) &&
+        (!('pendingEscrowCount' in data) || data.pendingEscrowCount == 0) &&
+        (!('pendingDeliveryCount' in data) || data.pendingDeliveryCount == 0) &&
+        (!('openDisputeCount' in data) || data.openDisputeCount == 0);
     }
 
     function isValidProduct(data) {
       return data.keys().hasAll(['id', 'shopId', 'ownerUid', 'name', 'priceKsh', 'category', 'quantity', 'status']) &&
-        data.keys().hasOnly(['id', 'shopId', 'shopName', 'ownerUid', 'name', 'description', 'priceKsh', 'category', 'subcategory', 'brand', 'model', 'condition', 'quantity', 'sku', 'warranty', 'deliveryInfo', 'deliveryFeeKsh', 'deliveryRegions', 'county', 'town', 'images', 'featured', 'trending', 'lipaPolePoleEnabled', 'minDepositPercent', 'installmentTermsSummary', 'rating', 'reviewCount', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'shopId', 'shopName', 'ownerUid', 'name', 'description', 'priceKsh', 'discountPercent', 'category', 'subcategory', 'brand', 'model', 'condition', 'quantity', 'sku', 'warranty', 'specifications', 'deliveryInfo', 'deliveryFeeKsh', 'deliveryRegions', 'county', 'town', 'images', 'videos', 'featured', 'trending', 'lipaPolePoleEnabled', 'minDepositPercent', 'installmentTermsSummary', 'activePolepoleCount', 'pendingEscrowCount', 'pendingDeliveryCount', 'openDisputeCount', 'rating', 'reviewCount', 'status', 'createdAt', 'updatedAt']) &&
         isStr(data.id, 64) &&
         isStr(data.shopId, 64) &&
         isStr(data.ownerUid, 128) &&
         isStr(data.name, 160) &&
         isNonNegNumber(data.priceKsh) &&
+        (!('discountPercent' in data) || isNonNegNumber(data.discountPercent)) &&
         isStr(data.category, 80) &&
         isNonNegNumber(data.quantity) &&
-        data.status in ['ACTIVE', 'OUT_OF_STOCK', 'SUSPENDED', 'REMOVED'] &&
+        data.status in ['ACTIVE', 'OUT_OF_STOCK', 'DRAFT', 'HIDDEN', 'SUSPENDED', 'REMOVED'] &&
         isOptStr(data, 'shopName', 120) &&
         isOptStr(data, 'description', 3000) &&
         isOptStr(data, 'subcategory', 80) &&
@@ -144,11 +155,17 @@ service cloud.firestore {
         isOptStr(data, 'model', 80) &&
         isOptStr(data, 'sku', 64) &&
         isOptStr(data, 'warranty', 160) &&
+        isOptStr(data, 'specifications', 2000) &&
         isOptStr(data, 'deliveryInfo', 300) &&
         isOptStr(data, 'installmentTermsSummary', 240) &&
         isOptStr(data, 'county', 64) &&
         isOptStr(data, 'town', 64) &&
-        (!('images' in data) || (data.images is list && data.images.size() <= 10));
+        (!('activePolepoleCount' in data) || isNonNegNumber(data.activePolepoleCount)) &&
+        (!('pendingEscrowCount' in data) || isNonNegNumber(data.pendingEscrowCount)) &&
+        (!('pendingDeliveryCount' in data) || isNonNegNumber(data.pendingDeliveryCount)) &&
+        (!('openDisputeCount' in data) || isNonNegNumber(data.openDisputeCount)) &&
+        (!('images' in data) || (data.images is list && data.images.size() <= 10)) &&
+        (!('videos' in data) || (data.videos is list && data.videos.size() <= 5));
     }
 
     function isValidOrder(data) {
@@ -436,7 +453,9 @@ service cloud.firestore {
 
     match /shops/{shopId} {
       allow get: if isValidId(shopId);
-      allow list: if resource.data.status == 'ACTIVE';
+      allow list: if resource.data.status == 'ACTIVE' ||
+        (isSignedIn() && resource.data.ownerUid == request.auth.uid) ||
+        isAdmin();
       allow create: if isValidId(shopId) && isVerified() && isValidShop(incoming()) &&
         incoming().ownerUid == request.auth.uid && incoming().status == 'ACTIVE';
       allow update: if isValidId(shopId) && isVerified() && isValidShop(incoming()) &&
@@ -444,7 +463,7 @@ service cloud.firestore {
           isAdmin() ||
           (isOwner(existing().ownerUid) && existing().status == 'ACTIVE' &&
             incoming().status == existing().status &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'county', 'town', 'address', 'phone', 'email', 'businessHours', 'logoUrl', 'bannerUrl', 'rating', 'reviewCount']))
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'shopCategory', 'county', 'town', 'address', 'phone', 'email', 'businessHours', 'deliveryOptions', 'paymentOptions', 'logoUrl', 'bannerUrl', 'rating', 'reviewCount', 'updatedAt']))
         );
       allow delete: if isValidId(shopId) && isAdmin();
     }
@@ -452,21 +471,27 @@ service cloud.firestore {
     match /products/{productId} {
       allow get: if isValidId(productId);
       allow list: if resource.data.status in ['ACTIVE', 'OUT_OF_STOCK'] ||
-        (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+        (isSignedIn() && resource.data.ownerUid == request.auth.uid) ||
+        isAdmin();
       allow create: if isValidId(productId) && isVerified() && isValidProduct(incoming()) &&
         incoming().ownerUid == request.auth.uid &&
+        isProductUnlocked(incoming()) &&
         exists(/databases/$(database)/documents/shops/$(incoming().shopId)) &&
-        get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.ownerUid == request.auth.uid;
+        get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.ownerUid == request.auth.uid &&
+        get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.status == 'ACTIVE';
       allow update: if isValidId(productId) && isVerified() && isValidProduct(incoming()) &&
         incoming().ownerUid == existing().ownerUid && (
           isAdmin() ||
           (isOwner(existing().ownerUid) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'priceKsh', 'category', 'subcategory', 'brand', 'model', 'condition', 'quantity', 'sku', 'warranty', 'deliveryInfo', 'deliveryFeeKsh', 'deliveryRegions', 'images', 'featured', 'trending', 'lipaPolePoleEnabled', 'minDepositPercent', 'installmentTermsSummary', 'status'])) ||
-          (incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'rating', 'reviewCount', 'status']) &&
-            incoming().quantity <= existing().quantity &&
-            incoming().status in ['ACTIVE', 'OUT_OF_STOCK'])
+            isProductUnlocked(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'priceKsh', 'discountPercent', 'category', 'subcategory', 'brand', 'model', 'condition', 'quantity', 'sku', 'warranty', 'specifications', 'deliveryInfo', 'deliveryFeeKsh', 'deliveryRegions', 'images', 'videos', 'featured', 'trending', 'lipaPolePoleEnabled', 'minDepositPercent', 'installmentTermsSummary', 'status', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'rating', 'reviewCount', 'status', 'activePolepoleCount', 'pendingEscrowCount', 'pendingDeliveryCount', 'openDisputeCount', 'updatedAt']) &&
+            incoming().status in ['ACTIVE', 'OUT_OF_STOCK', 'REMOVED'])
         );
-      allow delete: if isValidId(productId) && isVerified() && (isOwner(existing().ownerUid) || isAdmin());
+      allow delete: if isValidId(productId) && isVerified() && (
+        isAdmin() ||
+        (isOwner(existing().ownerUid) && isProductUnlocked(existing()))
+      );
     }
 
     match /orders/{orderId} {

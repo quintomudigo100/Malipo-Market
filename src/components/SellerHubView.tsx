@@ -1,24 +1,34 @@
 import React, { useState } from 'react';
-import { Store, Plus, Pencil, Trash2, X } from 'lucide-react';
+import { Store, Plus, Pencil, Trash2, X, Lock, Eye, EyeOff, AlertTriangle } from 'lucide-react';
 import { toast } from 'sonner';
 import { formatKsh } from '../lib/money';
 import {
   createSellerProduct,
   createSellerShop,
-  removeSellerProduct,
+  deleteSellerProduct,
   updateSellerProduct,
+  updateSellerShop,
 } from '../lib/malipoEngine';
-import { GENERATED_IMAGES, KENYA_COUNTIES } from '../data/kenyaCatalog';
+import {
+  POLEPOLE_LOCK_MESSAGE,
+  SAFE_DELETE_CONFIRM_MESSAGE,
+  computeProductProtection,
+} from '../lib/productProtection';
+import { KENYA_COUNTIES } from '../data/kenyaCatalog';
 import { DropzoneMediaUploader, type ProcessedMediaVariant } from './DropzoneMediaUploader';
-import type { Category, Order, Product, Shop, UserProfile } from '../types/malipo';
+import type { Category, DisputeCase, Order, Product, Shop, UserProfile } from '../types/malipo';
 
 interface Props {
   profile: UserProfile | null;
   shops: Shop[];
   products: Product[];
   orders: Order[];
+  disputes: DisputeCase[];
   categories: Category[];
   onRequireAuth: () => void;
+  onShopCreated?: (shop: Shop) => void;
+  onOptimisticProductUpdate?: (productId: string, patch: Partial<Product>) => void;
+  onOptimisticProductDelete?: (productId: string) => void;
 }
 
 export const SellerHubView: React.FC<Props> = ({
@@ -26,8 +36,12 @@ export const SellerHubView: React.FC<Props> = ({
   shops,
   products,
   orders,
+  disputes,
   categories,
   onRequireAuth,
+  onShopCreated,
+  onOptimisticProductUpdate,
+  onOptimisticProductDelete,
 }) => {
   const [shopName, setShopName] = useState('');
   const [shopDesc, setShopDesc] = useState('');
@@ -53,6 +67,16 @@ export const SellerHubView: React.FC<Props> = ({
   const [installmentTermsSummary, setInstallmentTermsSummary] = useState(
     'Flexible weekly or monthly Lipa Pole Pole installments protected in Malipo Escrow'
   );
+  const [shopLogoMedia, setShopLogoMedia] = useState<ProcessedMediaVariant[]>([]);
+  const [editingShopOpen, setEditingShopOpen] = useState(false);
+  const [editShopName, setEditShopName] = useState('');
+  const [editShopDesc, setEditShopDesc] = useState('');
+  const [editShopCounty, setEditShopCounty] = useState('Nairobi');
+  const [editShopTown, setEditShopTown] = useState('');
+  const [editShopAddress, setEditShopAddress] = useState('');
+  const [editShopPhone, setEditShopPhone] = useState('');
+  const [editShopHours, setEditShopHours] = useState('');
+  const [editShopLogo, setEditShopLogo] = useState<ProcessedMediaVariant[]>([]);
   const [mediaVariants, setMediaVariants] = useState<ProcessedMediaVariant[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -61,14 +85,18 @@ export const SellerHubView: React.FC<Props> = ({
   const [editName, setEditName] = useState('');
   const [editDesc, setEditDesc] = useState('');
   const [editPrice, setEditPrice] = useState<number>(0);
+  const [editDiscount, setEditDiscount] = useState<number>(0);
   const [editQty, setEditQty] = useState<number>(0);
   const [editCategory, setEditCategory] = useState('');
   const [editSubcat, setEditSubcat] = useState('');
+  const [editSpecs, setEditSpecs] = useState('');
+  const [editVideoUrl, setEditVideoUrl] = useState('');
+  const [editStatus, setEditStatus] = useState<'ACTIVE' | 'DRAFT' | 'HIDDEN' | 'OUT_OF_STOCK'>('ACTIVE');
   const [editMinDepositPct, setEditMinDepositPct] = useState<number>(20);
   const [editInstallmentTerms, setEditInstallmentTerms] = useState('');
   const [editMedia, setEditMedia] = useState<ProcessedMediaVariant[]>([]);
 
-  // Soft-remove confirmation modal
+  // Delete confirmation modal
   const [removingProduct, setRemovingProduct] = useState<Product | null>(null);
 
   if (!profile) {
@@ -109,6 +137,10 @@ export const SellerHubView: React.FC<Props> = ({
 
   const handleCreateShop = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (myShops.length > 0) {
+      toast.error('Your account already owns a shop. Edit your existing storefront instead.');
+      return;
+    }
     setBusy(true);
     try {
       const shop = await createSellerShop({
@@ -122,13 +154,15 @@ export const SellerHubView: React.FC<Props> = ({
         phone,
         email: profile.email,
         businessHours: hours,
-        logoUrl: GENERATED_IMAGES.shop,
-        bannerUrl: GENERATED_IMAGES.hero,
+        logoUrl: shopLogoMedia[0]?.thumbnailDataUrl || '',
+        bannerUrl: shopLogoMedia[0]?.mediumDataUrl || '',
       });
       setProdShopId(shop.id);
+      onShopCreated?.(shop);
       setShopName('');
       setShopDesc('');
       setAddress('');
+      setShopLogoMedia([]);
       toast.success(`Shop "${shop.name}" created`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to create shop');
@@ -137,15 +171,59 @@ export const SellerHubView: React.FC<Props> = ({
     }
   };
 
+  const openEditShop = (shop: Shop) => {
+    setEditShopName(shop.name);
+    setEditShopDesc(shop.description || '');
+    setEditShopCounty(shop.county);
+    setEditShopTown(shop.town);
+    setEditShopAddress(shop.address);
+    setEditShopPhone(shop.phone || '');
+    setEditShopHours(shop.businessHours || '');
+    setEditShopLogo([]);
+    setEditingShopOpen(true);
+  };
+
+  const handleSaveShopEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeShop) return;
+    setBusy(true);
+    try {
+      const updates: Partial<Shop> = {
+        name: editShopName,
+        description: editShopDesc,
+        county: editShopCounty,
+        town: editShopTown,
+        address: editShopAddress,
+        phone: editShopPhone,
+        businessHours: editShopHours,
+      };
+      if (editShopLogo[0]) {
+        updates.logoUrl = editShopLogo[0].thumbnailDataUrl;
+        updates.bannerUrl = editShopLogo[0].mediumDataUrl;
+      }
+      await updateSellerShop(activeShop.id, updates, profile.uid, profile.fullName);
+      onShopCreated?.({ ...activeShop, ...updates });
+      setEditingShopOpen(false);
+      toast.success('Shop details updated');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update shop');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleCreateProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeShop) return toast.error('Create a physical shop first.');
+    if (activeShop.status === 'SUSPENDED') {
+      return toast.error('Your shop is currently suspended and cannot publish new products.');
+    }
+    if (mediaVariants.length === 0) {
+      return toast.error('Please upload at least one real product photo before publishing.');
+    }
     setBusy(true);
     try {
-      const images =
-        mediaVariants.length > 0
-          ? mediaVariants.map((m) => m.mediumDataUrl)
-          : [GENERATED_IMAGES.smartphone];
+      const images = mediaVariants.map((m) => m.mediumDataUrl);
 
       await createSellerProduct({
         shopId: activeShop.id,
@@ -156,7 +234,7 @@ export const SellerHubView: React.FC<Props> = ({
         priceKsh: prodPrice,
         category: prodCategory,
         subcategory: prodSubcat,
-        brand: prodBrand || 'Malipo Verified',
+        brand: prodBrand || 'Independent Seller',
         model: prodSku || 'Standard',
         condition: 'New',
         quantity: prodQty,
@@ -187,31 +265,74 @@ export const SellerHubView: React.FC<Props> = ({
   };
 
   const handleAdjustQty = async (p: Product, delta: number) => {
+    const protection = computeProductProtection(p, myOrders, disputes);
+    if (protection.isLocked) {
+      toast.error(POLEPOLE_LOCK_MESSAGE);
+      return;
+    }
+    const nextQty = Math.max(0, p.quantity + delta);
+    const nextStatus = nextQty === 0 ? 'OUT_OF_STOCK' : p.status === 'OUT_OF_STOCK' ? 'ACTIVE' : p.status;
+    onOptimisticProductUpdate?.(p.id, { quantity: nextQty, status: nextStatus });
     try {
-      const nextQty = Math.max(0, p.quantity + delta);
       await updateSellerProduct(
         p.id,
         {
           quantity: nextQty,
-          status: nextQty === 0 ? 'OUT_OF_STOCK' : 'ACTIVE',
+          status: nextStatus,
         },
         profile.uid,
         profile.fullName
       );
       toast.success(`Inventory updated (${nextQty} units)`);
     } catch (err) {
+      onOptimisticProductUpdate?.(p.id, { quantity: p.quantity, status: p.status });
       toast.error(err instanceof Error ? err.message : 'Failed to update inventory');
     }
   };
 
+  const handleToggleVisibility = async (p: Product) => {
+    const protection = computeProductProtection(p, myOrders, disputes);
+    if (protection.isLocked) {
+      toast.error(POLEPOLE_LOCK_MESSAGE);
+      return;
+    }
+    const nextStatus: Product['status'] =
+      p.status === 'HIDDEN' || p.status === 'DRAFT'
+        ? p.quantity > 0
+          ? 'ACTIVE'
+          : 'OUT_OF_STOCK'
+        : 'HIDDEN';
+    onOptimisticProductUpdate?.(p.id, { status: nextStatus });
+    try {
+      await updateSellerProduct(p.id, { status: nextStatus }, profile.uid, profile.fullName);
+      toast.success(nextStatus === 'HIDDEN' ? 'Product hidden from Market' : 'Product published live');
+    } catch (err) {
+      onOptimisticProductUpdate?.(p.id, { status: p.status });
+      toast.error(err instanceof Error ? err.message : 'Failed to update visibility');
+    }
+  };
+
   const openEditModal = (p: Product) => {
+    const protection = computeProductProtection(p, myOrders, disputes);
+    if (protection.isLocked) {
+      toast.error(POLEPOLE_LOCK_MESSAGE);
+      return;
+    }
     setEditingProduct(p);
     setEditName(p.name);
     setEditDesc(p.description || '');
     setEditPrice(p.priceKsh);
+    setEditDiscount(p.discountPercent || 0);
     setEditQty(p.quantity);
     setEditCategory(p.category);
     setEditSubcat(p.subcategory || 'General');
+    setEditSpecs(p.specifications || '');
+    setEditVideoUrl(p.videos?.[0] || '');
+    setEditStatus(
+      p.status === 'DRAFT' || p.status === 'HIDDEN' || p.status === 'OUT_OF_STOCK'
+        ? p.status
+        : 'ACTIVE'
+    );
     setEditMinDepositPct(p.minDepositPercent || 20);
     setEditInstallmentTerms(
       p.installmentTermsSummary ||
@@ -224,31 +345,33 @@ export const SellerHubView: React.FC<Props> = ({
     e.preventDefault();
     if (!editingProduct) return;
     setBusy(true);
+    const prevSnapshot = { ...editingProduct };
+    const nextImages =
+      editMedia.length > 0
+        ? editMedia.map((m) => m.mediumDataUrl)
+        : editingProduct.images;
+    const patch: Partial<Product> = {
+      name: editName.trim(),
+      description: editDesc.trim(),
+      priceKsh: editPrice,
+      discountPercent: editDiscount,
+      quantity: editQty,
+      category: editCategory,
+      subcategory: editSubcat,
+      specifications: editSpecs.trim(),
+      videos: editVideoUrl.trim() ? [editVideoUrl.trim()] : editingProduct.videos || [],
+      minDepositPercent: editMinDepositPct,
+      installmentTermsSummary: editInstallmentTerms.trim(),
+      images: nextImages,
+      status: editStatus === 'ACTIVE' && editQty === 0 ? 'OUT_OF_STOCK' : editStatus,
+    };
+    onOptimisticProductUpdate?.(editingProduct.id, patch);
     try {
-      const nextImages =
-        editMedia.length > 0
-          ? editMedia.map((m) => m.mediumDataUrl)
-          : editingProduct.images;
-      await updateSellerProduct(
-        editingProduct.id,
-        {
-          name: editName.trim(),
-          description: editDesc.trim(),
-          priceKsh: editPrice,
-          quantity: editQty,
-          category: editCategory,
-          subcategory: editSubcat,
-          minDepositPercent: editMinDepositPct,
-          installmentTermsSummary: editInstallmentTerms.trim(),
-          images: nextImages,
-          status: editQty > 0 ? 'ACTIVE' : 'OUT_OF_STOCK',
-        },
-        profile.uid,
-        profile.fullName
-      );
+      await updateSellerProduct(editingProduct.id, patch, profile.uid, profile.fullName);
       toast.success('Product updated');
       setEditingProduct(null);
     } catch (err) {
+      onOptimisticProductUpdate?.(editingProduct.id, prevSnapshot);
       toast.error(err instanceof Error ? err.message : 'Failed to save changes');
     } finally {
       setBusy(false);
@@ -257,10 +380,17 @@ export const SellerHubView: React.FC<Props> = ({
 
   const handleConfirmRemove = async () => {
     if (!removingProduct) return;
+    const protection = computeProductProtection(removingProduct, myOrders, disputes);
+    if (protection.isLocked) {
+      toast.error(POLEPOLE_LOCK_MESSAGE);
+      setRemovingProduct(null);
+      return;
+    }
     setBusy(true);
     try {
-      await removeSellerProduct(removingProduct.id, profile.uid, profile.fullName);
-      toast.success('Product removed from marketplace catalog; active orders preserved.');
+      await deleteSellerProduct(removingProduct.id, profile.uid, profile.fullName);
+      onOptimisticProductDelete?.(removingProduct.id);
+      toast.success('Product removed from your shop.');
       setRemovingProduct(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to remove product');
@@ -299,79 +429,125 @@ export const SellerHubView: React.FC<Props> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-        {/* Physical Shop Registration */}
-        <form onSubmit={handleCreateShop} className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4 h-fit">
-          <div className="flex items-center gap-2">
-            <Store className="w-4 h-4 text-emerald-700" />
-            <h2 className="text-base font-semibold text-slate-900">Register Physical Shop</h2>
+        {/* Shop Summary (if already created) OR Create Shop Form */}
+        {myShops.length > 0 && activeShop ? (
+          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4 h-fit">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                {activeShop.logoUrl ? (
+                  <img
+                    src={activeShop.logoUrl}
+                    alt={activeShop.name}
+                    referrerPolicy="no-referrer"
+                    className="w-12 h-12 rounded-xl object-cover border border-slate-200 shrink-0"
+                  />
+                ) : (
+                  <div className="w-12 h-12 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold flex items-center justify-center shrink-0">
+                    {activeShop.name.slice(0, 2).toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <h2 className="text-base font-semibold text-slate-900 truncate">{activeShop.name}</h2>
+                  <p className="text-xs text-slate-500">
+                    {activeShop.town}, {activeShop.county} · {activeShop.status}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => openEditShop(activeShop)}
+                disabled={activeShop.status === 'SUSPENDED'}
+                className="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg hover:bg-slate-50 shrink-0 disabled:opacity-50"
+              >
+                Edit Shop
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">{activeShop.description || 'Registered storefront on Malipo Market.'}</p>
+            <div className="text-xs text-slate-500 space-y-1 pt-2 border-t border-slate-100">
+              <p><strong className="text-slate-800">Address:</strong> {activeShop.address}</p>
+              <p><strong className="text-slate-800">Phone:</strong> {activeShop.phone || 'Not set'}</p>
+              <p><strong className="text-slate-800">Hours:</strong> {activeShop.businessHours || 'Not set'}</p>
+            </div>
           </div>
+        ) : (
+          <form onSubmit={handleCreateShop} className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4 h-fit">
+            <div className="flex items-center gap-2">
+              <Store className="w-4 h-4 text-emerald-700" />
+              <h2 className="text-base font-semibold text-slate-900">Create Your Shop</h2>
+            </div>
 
-          <input
-            type="text"
-            required
-            value={shopName}
-            onChange={(e) => setShopName(e.target.value)}
-            placeholder="Physical Shop Name"
-            className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
-          />
-          <textarea
-            rows={2}
-            value={shopDesc}
-            onChange={(e) => setShopDesc(e.target.value)}
-            placeholder="What does your storefront sell?"
-            className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
-          />
-          <div className="grid grid-cols-2 gap-3">
-            <select
-              value={county}
-              onChange={(e) => setCounty(e.target.value)}
-              className="px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-            >
-              {KENYA_COUNTIES.map((c) => (
-                <option key={c} value={c}>{c}</option>
-              ))}
-            </select>
             <input
               type="text"
               required
-              value={town}
-              onChange={(e) => setTown(e.target.value)}
-              placeholder="Town / Estate"
-              className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              value={shopName}
+              onChange={(e) => setShopName(e.target.value)}
+              placeholder="Physical Shop Name"
+              className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
             />
-          </div>
-          <input
-            type="text"
-            required
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-            placeholder="Street / Building / Shop Number"
-            className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
-          />
-          <div className="grid grid-cols-2 gap-3">
+            <textarea
+              rows={2}
+              value={shopDesc}
+              onChange={(e) => setShopDesc(e.target.value)}
+              placeholder="What does your storefront sell?"
+              className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <select
+                value={county}
+                onChange={(e) => setCounty(e.target.value)}
+                className="px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+              >
+                {KENYA_COUNTIES.map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+              <input
+                type="text"
+                required
+                value={town}
+                onChange={(e) => setTown(e.target.value)}
+                placeholder="Town / Estate"
+                className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              />
+            </div>
             <input
               type="text"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              placeholder="Business Phone"
-              className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              required
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="Street / Building / Shop Number"
+              className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
             />
-            <input
-              type="text"
-              value={hours}
-              onChange={(e) => setHours(e.target.value)}
-              placeholder="Business Hours"
-              className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                type="text"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="Business Phone"
+                className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              />
+              <input
+                type="text"
+                value={hours}
+                onChange={(e) => setHours(e.target.value)}
+                placeholder="Business Hours"
+                className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              />
+            </div>
+            <DropzoneMediaUploader
+              label="Upload Shop Logo (Optional)"
+              maxFiles={1}
+              onMediaReady={setShopLogoMedia}
             />
-          </div>
-          <button
-            type="submit"
-            disabled={busy}
-            className="w-full py-2.5 bg-slate-900 text-white text-sm font-medium rounded-lg hover:bg-slate-800"
-          >
-            Create Shop
-          </button>
-        </form>
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full py-2.5 bg-slate-900 text-white text-sm font-medium rounded-lg hover:bg-slate-800"
+            >
+              {busy ? 'Creating Shop...' : 'Create Shop'}
+            </button>
+          </form>
+        )}
 
         {/* Add Product Listing */}
         <form onSubmit={handleCreateProduct} className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
@@ -540,10 +716,22 @@ export const SellerHubView: React.FC<Props> = ({
       {/* Inventory Table */}
       {myProducts.length > 0 && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-100">
+          <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-4">
             <h3 className="text-base font-semibold text-slate-900">Your Product Inventory ({myProducts.length})</h3>
+            {myProducts.some((p) => computeProductProtection(p, myOrders, disputes).isLocked) && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                <Lock className="w-3 h-3" />
+                Active Polepole Contracts
+              </span>
+            )}
           </div>
-          <div className="overflow-x-auto">
+          {myProducts.some((p) => computeProductProtection(p, myOrders, disputes).isLocked) && (
+            <div className="mx-6 mt-4 flex items-start gap-2.5 p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <p>{POLEPOLE_LOCK_MESSAGE}</p>
+            </div>
+          )}
+          <div className="overflow-x-auto mt-2">
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
                 <tr>
@@ -551,76 +739,121 @@ export const SellerHubView: React.FC<Props> = ({
                   <th className="py-3 px-4">Category</th>
                   <th className="py-3 px-4 text-right">Price</th>
                   <th className="py-3 px-4 text-center">Stock</th>
-                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4">Status & Lock</th>
                   <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {myProducts.map((p) => (
-                  <tr key={p.id}>
-                    <td className="py-3 px-4 font-medium text-slate-900">
-                      <div className="flex items-center gap-3">
-                        {p.images?.[0] && (
-                          <img
-                            src={p.images[0]}
-                            alt={p.name}
-                            className="w-9 h-9 rounded object-cover bg-slate-100 shrink-0"
-                          />
-                        )}
-                        <div>
-                          <p className="font-medium text-slate-900">{p.name}</p>
-                          <p className="text-[11px] text-slate-500 font-mono-num">
-                            Min {p.minDepositPercent || 20}% deposit
-                          </p>
+                {myProducts.map((p) => {
+                  const protection = computeProductProtection(p, myOrders, disputes);
+                  const locked = protection.isLocked;
+                  return (
+                    <tr key={p.id}>
+                      <td className="py-3 px-4 font-medium text-slate-900">
+                        <div className="flex items-center gap-3">
+                          {p.images?.[0] && (
+                            <img
+                              src={p.images[0]}
+                              alt={p.name}
+                              loading="lazy"
+                              className="w-9 h-9 rounded object-cover bg-slate-100 shrink-0"
+                            />
+                          )}
+                          <div>
+                            <p className="font-medium text-slate-900 inline-flex items-center gap-1.5">
+                              {p.name}
+                              {locked && <Lock className="w-3.5 h-3.5 text-amber-700" />}
+                            </p>
+                            <p className="text-[11px] text-slate-500 font-mono-num">
+                              Min {p.minDepositPercent || 20}% deposit
+                            </p>
+                          </div>
                         </div>
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-slate-600">{p.category} · {p.subcategory}</td>
-                    <td className="py-3 px-4 text-right font-mono-num font-semibold">{formatKsh(p.priceKsh)}</td>
-                    <td className="py-3 px-4 text-center">
-                      <div className="inline-flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleAdjustQty(p, -1)}
-                          className="w-6 h-6 border border-slate-200 rounded hover:bg-slate-50"
-                        >
-                          -
-                        </button>
-                        <span className="font-mono-num w-6 text-center">{p.quantity}</span>
-                        <button
-                          type="button"
-                          onClick={() => handleAdjustQty(p, 1)}
-                          className="w-6 h-6 border border-slate-200 rounded hover:bg-slate-50"
-                        >
-                          +
-                        </button>
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-emerald-700 font-medium">{p.status}</td>
-                    <td className="py-3 px-4 text-right">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(p)}
-                          aria-label="Edit product"
-                          className="px-2.5 py-1.5 text-slate-700 hover:bg-slate-100 rounded-md inline-flex items-center gap-1 font-medium"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                          <span>Edit</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setRemovingProduct(p)}
-                          aria-label="Remove product"
-                          className="px-2.5 py-1.5 text-red-600 hover:bg-red-50 rounded-md inline-flex items-center gap-1 font-medium"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Remove</span>
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="py-3 px-4 text-slate-600">{p.category} · {p.subcategory}</td>
+                      <td className="py-3 px-4 text-right font-mono-num font-semibold">{formatKsh(p.priceKsh)}</td>
+                      <td className="py-3 px-4 text-center">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={locked}
+                            title={locked ? POLEPOLE_LOCK_MESSAGE : 'Decrease stock'}
+                            onClick={() => handleAdjustQty(p, -1)}
+                            className="w-6 h-6 border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            -
+                          </button>
+                          <span className="font-mono-num w-6 text-center">{p.quantity}</span>
+                          <button
+                            type="button"
+                            disabled={locked}
+                            title={locked ? POLEPOLE_LOCK_MESSAGE : 'Increase stock'}
+                            onClick={() => handleAdjustQty(p, 1)}
+                            className="w-6 h-6 border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex flex-col gap-1">
+                          <span className="text-emerald-700 font-medium">{p.status}</span>
+                          {locked && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded w-fit whitespace-nowrap">
+                              <Lock className="w-3 h-3" />
+                              Active Polepole Contracts
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={locked}
+                            title={locked ? POLEPOLE_LOCK_MESSAGE : 'Edit product'}
+                            onClick={() => openEditModal(p)}
+                            aria-label="Edit product"
+                            className="px-2.5 py-1.5 text-slate-700 hover:bg-slate-100 rounded-md inline-flex items-center gap-1 font-medium disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={locked}
+                            title={locked ? POLEPOLE_LOCK_MESSAGE : 'Hide or publish product'}
+                            onClick={() => void handleToggleVisibility(p)}
+                            className="px-2.5 py-1.5 text-slate-700 hover:bg-slate-100 rounded-md inline-flex items-center gap-1 font-medium disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            {p.status === 'HIDDEN' || p.status === 'DRAFT' ? (
+                              <>
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>{p.status === 'DRAFT' ? 'Publish' : 'Unhide'}</span>
+                              </>
+                            ) : (
+                              <>
+                                <EyeOff className="w-3.5 h-3.5" />
+                                <span>Hide</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={locked}
+                            title={locked ? POLEPOLE_LOCK_MESSAGE : 'Remove product'}
+                            onClick={() => setRemovingProduct(p)}
+                            aria-label="Remove product"
+                            className="px-2.5 py-1.5 text-red-600 hover:bg-red-50 rounded-md inline-flex items-center gap-1 font-medium disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -735,6 +968,52 @@ export const SellerHubView: React.FC<Props> = ({
               </div>
             </div>
 
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Discount %</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={90}
+                  value={editDiscount}
+                  onChange={(e) => setEditDiscount(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono-num border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Status</label>
+                <select
+                  value={editStatus}
+                  onChange={(e) => setEditStatus(e.target.value as typeof editStatus)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                >
+                  <option value="ACTIVE">Published</option>
+                  <option value="DRAFT">Draft</option>
+                  <option value="HIDDEN">Hidden</option>
+                  <option value="OUT_OF_STOCK">Out of Stock</option>
+                </select>
+              </div>
+              <div className="col-span-2">
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Video URL (Optional)</label>
+                <input
+                  type="text"
+                  value={editVideoUrl}
+                  onChange={(e) => setEditVideoUrl(e.target.value)}
+                  className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">Specifications</label>
+              <input
+                type="text"
+                value={editSpecs}
+                onChange={(e) => setEditSpecs(e.target.value)}
+                className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
+              />
+            </div>
+
             <div>
               <label className="block text-[11px] font-medium text-slate-500 mb-1">Installment Terms</label>
               <input
@@ -771,21 +1050,19 @@ export const SellerHubView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Soft Remove Confirmation Modal */}
+      {/* Safe Delete Confirmation Modal */}
       {removingProduct && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4">
-            <h3 className="text-base font-semibold text-slate-900">Remove "{removingProduct.name}"?</h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              This removes the listing from the public Malipo Market catalog immediately. Any existing installment buyers keep full access to their immutable purchase snapshot, escrow payments, and dispute protection.
-            </p>
+            <h3 className="text-base font-semibold text-slate-900">Delete &ldquo;{removingProduct.name}&rdquo;?</h3>
+            <p className="text-xs text-slate-600 leading-relaxed">{SAFE_DELETE_CONFIRM_MESSAGE}</p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setRemovingProduct(null)}
                 className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg"
               >
-                Keep Listing
+                Keep Product
               </button>
               <button
                 type="button"
@@ -793,10 +1070,109 @@ export const SellerHubView: React.FC<Props> = ({
                 onClick={handleConfirmRemove}
                 className="px-4 py-2 text-xs font-medium text-white bg-red-600 rounded-lg hover:bg-red-700"
               >
-                {busy ? 'Removing...' : 'Confirm Remove'}
+                {busy ? 'Deleting...' : 'Confirm Delete'}
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {/* Edit Shop Modal */}
+      {editingShopOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <form
+            onSubmit={handleSaveShopEdit}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-4 my-8"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">Edit Shop Details</h3>
+              <button
+                type="button"
+                onClick={() => setEditingShopOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <input
+              type="text"
+              required
+              value={editShopName}
+              onChange={(e) => setEditShopName(e.target.value)}
+              placeholder="Shop Name"
+              className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
+            />
+            <textarea
+              rows={2}
+              value={editShopDesc}
+              onChange={(e) => setEditShopDesc(e.target.value)}
+              placeholder="Shop Description"
+              className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <select
+                value={editShopCounty}
+                onChange={(e) => setEditShopCounty(e.target.value)}
+                className="px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+              >
+                {KENYA_COUNTIES.map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+              <input
+                type="text"
+                required
+                value={editShopTown}
+                onChange={(e) => setEditShopTown(e.target.value)}
+                placeholder="Town / Estate"
+                className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              />
+            </div>
+            <input
+              type="text"
+              required
+              value={editShopAddress}
+              onChange={(e) => setEditShopAddress(e.target.value)}
+              placeholder="Address"
+              className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg"
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                type="text"
+                value={editShopPhone}
+                onChange={(e) => setEditShopPhone(e.target.value)}
+                placeholder="Phone"
+                className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              />
+              <input
+                type="text"
+                value={editShopHours}
+                onChange={(e) => setEditShopHours(e.target.value)}
+                placeholder="Business Hours"
+                className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              />
+            </div>
+            <DropzoneMediaUploader
+              label="Replace Shop Logo (Optional)"
+              maxFiles={1}
+              onMediaReady={setEditShopLogo}
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingShopOpen(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800"
+              >
+                {busy ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

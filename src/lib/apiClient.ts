@@ -10,10 +10,12 @@ export const apiClient = axios.create({
 });
 
 axiosRetry(apiClient, {
-  retries: 2,
+  retries: 3,
   retryDelay: axiosRetry.exponentialDelay,
-  retryCondition: (error) =>
-    axiosRetry.isNetworkOrIdempotentRequestError(error) || (error.response?.status ?? 0) >= 500,
+  retryCondition: (error) => {
+    const status = error.response?.status ?? 0;
+    return axiosRetry.isNetworkOrIdempotentRequestError(error) || status >= 500;
+  },
 });
 
 export interface ClientMeta {
@@ -57,5 +59,51 @@ export async function emitRealtimeEvent(params: {
     return { ip: res.data.ip, device: res.data.device };
   } catch {
     return fetchClientMeta();
+  }
+}
+
+export async function validateShopCreateApi(payload: {
+  ownerUid: string;
+  existingShopCount: number;
+  name: string;
+  shopCategory: string;
+  county: string;
+  town: string;
+  address: string;
+  phone: string;
+  email: string;
+  businessHours: string;
+}): Promise<void> {
+  try {
+    await apiClient.post('/shops/validate-create', payload);
+  } catch (err: unknown) {
+    if (axios.isAxiosError(err) && err.response?.data?.error) {
+      throw new Error(String(err.response.data.error));
+    }
+    throw err;
+  }
+}
+
+export async function validateProductGuardApi(
+  mode: 'edit' | 'delete',
+  productId: string,
+  payload: {
+    actorUid: string;
+    productOwnerUid: string;
+    shopOwnerUid: string;
+    activePolepoleCount: number;
+    pendingEscrowCount: number;
+    pendingDeliveryCount: number;
+    openDisputeCount: number;
+  }
+): Promise<void> {
+  const endpoint = mode === 'edit' ? `/products/${productId}/validate-edit` : `/products/${productId}/validate-delete`;
+  try {
+    await apiClient.post(endpoint, payload);
+  } catch (err: unknown) {
+    if (axios.isAxiosError(err) && err.response?.data?.error) {
+      throw new Error(String(err.response.data.error));
+    }
+    throw err;
   }
 }

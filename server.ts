@@ -139,6 +139,107 @@ async function bootstrap() {
     return res.json({ dispatched: true, streamId: record.streamId, ip, device });
   });
 
+  const ValidateShopCreateSchema = z.object({
+    ownerUid: z.string().min(1).max(128),
+    existingShopCount: z.number().int().min(0),
+    name: z.string().trim().min(2).max(120),
+    shopCategory: z.string().trim().min(2).max(80),
+    county: z.string().trim().min(2).max(64),
+    town: z.string().trim().min(2).max(64),
+    address: z.string().trim().min(3).max(200),
+    phone: z.string().trim().min(6).max(32),
+    email: z.string().email().max(160),
+    businessHours: z.string().trim().min(2).max(120),
+  });
+
+  app.post('/api/shops/validate-create', (req, res) => {
+    const parsed = ValidateShopCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        allowed: false,
+        error: parsed.error.issues[0]?.message || 'Invalid shop creation details.',
+      });
+    }
+    if (parsed.data.existingShopCount > 0) {
+      return res.status(409).json({
+        allowed: false,
+        error: 'Duplicate shop creation blocked. Your account already owns a shop on Malipo Market.',
+      });
+    }
+    return res.json({ allowed: true });
+  });
+
+  const ValidateProductGuardSchema = z.object({
+    actorUid: z.string().min(1).max(128),
+    productOwnerUid: z.string().min(1).max(128),
+    shopOwnerUid: z.string().min(1).max(128),
+    activePolepoleCount: z.number().int().min(0).default(0),
+    pendingEscrowCount: z.number().int().min(0).default(0),
+    pendingDeliveryCount: z.number().int().min(0).default(0),
+    openDisputeCount: z.number().int().min(0).default(0),
+  });
+
+  function evaluateProductGuard(body: unknown) {
+    const parsed = ValidateProductGuardSchema.safeParse(body);
+    if (!parsed.success) {
+      return {
+        status: 400,
+        body: { allowed: false, error: 'Invalid product guard verification payload.' },
+      };
+    }
+    const {
+      actorUid,
+      productOwnerUid,
+      shopOwnerUid,
+      activePolepoleCount,
+      pendingEscrowCount,
+      pendingDeliveryCount,
+      openDisputeCount,
+    } = parsed.data;
+
+    if (actorUid !== productOwnerUid || actorUid !== shopOwnerUid) {
+      return {
+        status: 403,
+        body: { allowed: false, error: 'Forbidden: Only the verified shop and product owner can perform this action.' },
+      };
+    }
+
+    if (
+      activePolepoleCount > 0 ||
+      pendingEscrowCount > 0 ||
+      pendingDeliveryCount > 0 ||
+      openDisputeCount > 0
+    ) {
+      return {
+        status: 423,
+        body: {
+          allowed: false,
+          locked: true,
+          error:
+            'This product currently has customers paying through the Pay Polepole installment plan. Product editing or removal is temporarily locked until all active installment contracts have been completed, cancelled, or refunded.',
+          counts: {
+            activePolepoleCount,
+            pendingEscrowCount,
+            pendingDeliveryCount,
+            openDisputeCount,
+          },
+        },
+      };
+    }
+
+    return { status: 200, body: { allowed: true, locked: false } };
+  }
+
+  app.post('/api/products/:productId/validate-edit', (req, res) => {
+    const result = evaluateProductGuard(req.body);
+    return res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/products/:productId/validate-delete', (req, res) => {
+    const result = evaluateProductGuard(req.body);
+    return res.status(result.status).json(result.body);
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
