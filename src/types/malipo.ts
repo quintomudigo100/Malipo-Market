@@ -30,13 +30,17 @@ export type FundStatus = 'ACTIVE' | 'PAUSED' | 'CLOSED';
 
 export type EscrowTxType = 'DEPOSIT' | 'WITHDRAWAL';
 
+export type ProviderServiceType = 'CASH_IN' | 'CASH_OUT' | 'BOTH';
+
 export type EscrowTxStatus =
   | 'PENDING'
   | 'PENDING_PROVIDER'
+  | 'PROCESSING'
   | 'PROVIDER_APPROVED'
   | 'INFO_REQUESTED'
   | 'PARTIAL_CONFIRMED'
   | 'COMPLETED'
+  | 'FAILED'
   | 'CANCELLED'
   | 'REJECTED'
   | 'DISPUTED'
@@ -254,10 +258,65 @@ export interface Order {
   updatedAt?: string;
 }
 
+export interface ProviderVerificationDoc {
+  name: string;
+  dataUrl: string;
+  docType?: string;
+}
+
+export interface ProviderApplication {
+  uid: string;
+  userId: string;
+  businessName: string;
+  providerType: string;
+  contactPerson: string;
+  phone: string;
+  email: string;
+  location: string;
+  description: string;
+  servicesOffered: ProviderServiceType;
+  cashInFeePercent: number;
+  cashOutFeePercent: number;
+  feeDescription?: string;
+  minAmountKsh: number;
+  maxAmountKsh: number;
+  paymentMethods: string[];
+  logoUrl?: string;
+  cashInInstructions?: string;
+  cashOutInstructions?: string;
+  settlementAccountMasked?: string;
+  additionalInfo?: string;
+  verificationDocs: ProviderVerificationDoc[];
+  status: ProviderStatus;
+  infoRequested?: boolean;
+  adminNote?: string;
+  submittedAt: string;
+  updatedAt: string;
+}
+
 export interface EscrowProvider {
   uid: string;
   userId: string;
   businessName: string;
+  providerType?: string;
+  contactPerson?: string;
+  phone?: string;
+  email?: string;
+  location?: string;
+  description?: string;
+  servicesOffered?: ProviderServiceType;
+  cashInFeePercent?: number;
+  cashOutFeePercent?: number;
+  feeDescription?: string;
+  minAmountKsh?: number;
+  maxAmountKsh?: number;
+  paymentMethods?: string[];
+  logoUrl?: string;
+  cashInInstructions?: string;
+  cashOutInstructions?: string;
+  defaultFundId?: string;
+  infoRequested?: boolean;
+  adminNote?: string;
   status: ProviderStatus;
   registrationFeeKsh: number;
   totalCollateralKsh: number;
@@ -312,6 +371,9 @@ export interface EscrowTransaction {
   floatlinkReference?: string;
   userConfirmed: boolean;
   providerConfirmed: boolean;
+  payoutDetailsSummary?: string;
+  paymentMethod?: string;
+  failureReason?: string;
   status: EscrowTxStatus;
   disputeReason?: string;
   resolutionNote?: string;

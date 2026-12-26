@@ -107,3 +107,49 @@ export async function validateProductGuardApi(
     throw err;
   }
 }
+
+export async function validateProviderApplicationApi(payload: {
+  businessName: string;
+  providerType: string;
+  contactPerson: string;
+  phone: string;
+  email: string;
+  location: string;
+  description: string;
+  servicesOffered: 'CASH_IN' | 'CASH_OUT' | 'BOTH';
+  cashInFeePercent: number;
+  cashOutFeePercent: number;
+  minAmountKsh: number;
+  maxAmountKsh: number;
+  paymentMethods: string[];
+}): Promise<void> {
+  try {
+    await apiClient.post('/providers/validate-application', payload);
+  } catch (err: unknown) {
+    if (axios.isAxiosError(err) && err.response?.data?.error) {
+      throw new Error(String(err.response.data.error));
+    }
+    throw err;
+  }
+}
+
+export async function validateCashRequestApi(payload: {
+  type: 'DEPOSIT' | 'WITHDRAWAL';
+  providerStatus: string;
+  servicesOffered?: 'CASH_IN' | 'CASH_OUT' | 'BOTH';
+  amountKsh: number;
+  minAmountKsh: number;
+  maxAmountKsh: number;
+  availableWalletKsh?: number;
+  hasDuplicatePending?: boolean;
+}): Promise<void> {
+  const endpoint = payload.type === 'DEPOSIT' ? '/escrow/validate-cash-in' : '/escrow/validate-cash-out';
+  try {
+    await apiClient.post(endpoint, payload);
+  } catch (err: unknown) {
+    if (axios.isAxiosError(err) && err.response?.data?.error) {
+      throw new Error(String(err.response.data.error));
+    }
+    throw err;
+  }
+}

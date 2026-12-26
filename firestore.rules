@@ -226,15 +226,68 @@ service cloud.firestore {
 
     function isValidEscrowProvider(data) {
       return data.keys().hasAll(['uid', 'userId', 'businessName', 'status', 'registrationFeeKsh', 'totalCollateralKsh', 'availableCollateralKsh', 'lockedCollateralKsh']) &&
-        data.keys().hasOnly(['uid', 'userId', 'businessName', 'status', 'registrationFeeKsh', 'totalCollateralKsh', 'availableCollateralKsh', 'lockedCollateralKsh', 'platformContributedKsh', 'discountedPurchasedKsh', 'totalVolumeKsh', 'rating', 'registeredAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'userId', 'businessName', 'providerType', 'contactPerson', 'phone', 'email',
+          'location', 'description', 'servicesOffered', 'cashInFeePercent', 'cashOutFeePercent',
+          'feeDescription', 'minAmountKsh', 'maxAmountKsh', 'paymentMethods', 'logoUrl',
+          'cashInInstructions', 'cashOutInstructions', 'defaultFundId', 'infoRequested', 'adminNote',
+          'status', 'registrationFeeKsh', 'totalCollateralKsh', 'availableCollateralKsh',
+          'lockedCollateralKsh', 'platformContributedKsh', 'discountedPurchasedKsh',
+          'totalVolumeKsh', 'rating', 'registeredAt', 'updatedAt'
+        ]) &&
         isStr(data.uid, 128) &&
         isStr(data.userId, 64) &&
         isStr(data.businessName, 120) &&
+        isOptStr(data, 'providerType', 64) &&
+        isOptStr(data, 'contactPerson', 120) &&
+        isOptStr(data, 'phone', 40) &&
+        isOptStr(data, 'email', 160) &&
+        isOptStr(data, 'location', 160) &&
+        isOptStr(data, 'description', 1000) &&
+        (!('servicesOffered' in data) || data.servicesOffered in ['CASH_IN', 'CASH_OUT', 'BOTH']) &&
+        isOptStr(data, 'feeDescription', 300) &&
+        isOptStr(data, 'logoUrl', 250000) &&
+        isOptStr(data, 'cashInInstructions', 600) &&
+        isOptStr(data, 'cashOutInstructions', 600) &&
+        isOptStr(data, 'defaultFundId', 64) &&
+        isOptStr(data, 'adminNote', 500) &&
+        (!('paymentMethods' in data) || (data.paymentMethods is list && data.paymentMethods.size() <= 10)) &&
         data.status in ['PENDING_APPROVAL', 'ACTIVE', 'REJECTED', 'SUSPENDED'] &&
         isNonNegNumber(data.registrationFeeKsh) &&
         isNonNegNumber(data.totalCollateralKsh) &&
         isNonNegNumber(data.availableCollateralKsh) &&
         isNonNegNumber(data.lockedCollateralKsh);
+    }
+
+    function isValidProviderApplication(data) {
+      return data.keys().hasAll(['uid', 'userId', 'businessName', 'providerType', 'contactPerson', 'phone', 'email', 'location', 'servicesOffered', 'status']) &&
+        data.keys().hasOnly([
+          'uid', 'userId', 'businessName', 'providerType', 'contactPerson', 'phone', 'email',
+          'location', 'description', 'servicesOffered', 'cashInFeePercent', 'cashOutFeePercent',
+          'feeDescription', 'minAmountKsh', 'maxAmountKsh', 'paymentMethods', 'logoUrl',
+          'cashInInstructions', 'cashOutInstructions', 'settlementAccountMasked', 'additionalInfo',
+          'verificationDocs', 'status', 'infoRequested', 'adminNote', 'submittedAt', 'updatedAt'
+        ]) &&
+        isStr(data.uid, 128) &&
+        isStr(data.userId, 64) &&
+        isStr(data.businessName, 120) &&
+        isStr(data.providerType, 64) &&
+        isStr(data.contactPerson, 120) &&
+        isStr(data.phone, 40) &&
+        isStr(data.email, 160) &&
+        isStr(data.location, 160) &&
+        data.servicesOffered in ['CASH_IN', 'CASH_OUT', 'BOTH'] &&
+        isOptStr(data, 'description', 1000) &&
+        isOptStr(data, 'feeDescription', 300) &&
+        isOptStr(data, 'logoUrl', 250000) &&
+        isOptStr(data, 'cashInInstructions', 600) &&
+        isOptStr(data, 'cashOutInstructions', 600) &&
+        isOptStr(data, 'settlementAccountMasked', 120) &&
+        isOptStr(data, 'additionalInfo', 1000) &&
+        isOptStr(data, 'adminNote', 500) &&
+        (!('paymentMethods' in data) || (data.paymentMethods is list && data.paymentMethods.size() <= 10)) &&
+        (!('verificationDocs' in data) || (data.verificationDocs is list && data.verificationDocs.size() <= 5)) &&
+        data.status in ['PENDING_APPROVAL', 'ACTIVE', 'REJECTED', 'SUSPENDED'];
     }
 
     function isValidEscrowFund(data) {
@@ -253,7 +306,7 @@ service cloud.firestore {
 
     function isValidEscrowTransaction(data) {
       return data.keys().hasAll(['id', 'escrowCode', 'fundId', 'providerUid', 'userUid', 'type', 'grossAmountKsh', 'netKsh', 'userConfirmed', 'providerConfirmed', 'status']) &&
-        data.keys().hasOnly(['id', 'escrowCode', 'fundId', 'fundName', 'providerUid', 'providerName', 'userUid', 'userName', 'shopId', 'shopName', 'customerWalletBalanceKsh', 'collateralReservedKsh', 'depositProofUrl', 'infoRequestedNote', 'rejectionReason', 'approvalHistory', 'type', 'grossAmountKsh', 'ratePercent', 'netKsh', 'floatlinkReference', 'userConfirmed', 'providerConfirmed', 'status', 'disputeReason', 'resolutionNote', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'escrowCode', 'fundId', 'fundName', 'providerUid', 'providerName', 'userUid', 'userName', 'shopId', 'shopName', 'customerWalletBalanceKsh', 'collateralReservedKsh', 'depositProofUrl', 'infoRequestedNote', 'rejectionReason', 'approvalHistory', 'type', 'grossAmountKsh', 'ratePercent', 'netKsh', 'floatlinkReference', 'userConfirmed', 'providerConfirmed', 'payoutDetailsSummary', 'paymentMethod', 'failureReason', 'status', 'disputeReason', 'resolutionNote', 'createdAt', 'updatedAt']) &&
         isStr(data.id, 64) &&
         isStr(data.escrowCode, 64) &&
         isStr(data.fundId, 64) &&
@@ -264,13 +317,18 @@ service cloud.firestore {
         isNonNegNumber(data.netKsh) &&
         data.userConfirmed is bool &&
         data.providerConfirmed is bool &&
+        isOptStr(data, 'payoutDetailsSummary', 200) &&
+        isOptStr(data, 'paymentMethod', 80) &&
+        isOptStr(data, 'failureReason', 500) &&
         data.status in [
           'PENDING',
           'PENDING_PROVIDER',
+          'PROCESSING',
           'PROVIDER_APPROVED',
           'INFO_REQUESTED',
           'PARTIAL_CONFIRMED',
           'COMPLETED',
+          'FAILED',
           'CANCELLED',
           'REJECTED',
           'DISPUTED',
@@ -550,47 +608,77 @@ service cloud.firestore {
     }
 
     match /escrowProviders/{providerId} {
-      allow get: if isValidId(providerId) && isSignedIn() && (
-        isOwner(providerId) || isAdmin() || existing().status == 'ACTIVE'
+      allow get: if isValidId(providerId) && (
+        existing().status == 'ACTIVE' ||
+        (isSignedIn() && (isOwner(providerId) || isAdmin()))
       );
-      allow list: if isSignedIn() && (
-        resource.data.status == 'ACTIVE' ||
-        resource.data.uid == request.auth.uid ||
-        isAdmin()
-      );
+      allow list: if resource.data.status == 'ACTIVE' ||
+        (isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin()));
       allow create: if isValidId(providerId) && isVerified() && isOwner(providerId) &&
         isValidEscrowProvider(incoming()) &&
         incoming().uid == request.auth.uid &&
         incoming().status == 'PENDING_APPROVAL' &&
-        incoming().registrationFeeKsh == 5000 &&
-        incoming().totalCollateralKsh == 5000 &&
-        incoming().availableCollateralKsh == 5000 &&
-        incoming().lockedCollateralKsh == 0;
+        incoming().lockedCollateralKsh == 0 &&
+        ((incoming().registrationFeeKsh == 0 && incoming().totalCollateralKsh == 0 && incoming().availableCollateralKsh == 0) ||
+         (incoming().registrationFeeKsh == 5000 && incoming().totalCollateralKsh == 5000 && incoming().availableCollateralKsh == 5000));
       allow update: if isValidId(providerId) && isVerified() && isValidEscrowProvider(incoming()) &&
         incoming().uid == existing().uid && (
           isAdmin() ||
           (isOwner(providerId) && existing().status == 'ACTIVE' && incoming().status == 'ACTIVE' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'totalCollateralKsh', 'availableCollateralKsh', 'lockedCollateralKsh', 'platformContributedKsh', 'discountedPurchasedKsh', 'totalVolumeKsh', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'businessName', 'providerType', 'contactPerson', 'phone', 'email', 'location',
+              'description', 'servicesOffered', 'cashInFeePercent', 'cashOutFeePercent',
+              'feeDescription', 'minAmountKsh', 'maxAmountKsh', 'paymentMethods', 'logoUrl',
+              'cashInInstructions', 'cashOutInstructions', 'totalCollateralKsh',
+              'availableCollateralKsh', 'lockedCollateralKsh', 'platformContributedKsh',
+              'discountedPurchasedKsh', 'totalVolumeKsh', 'updatedAt'
+            ])) ||
+          (isOwner(providerId) && existing().status in ['PENDING_APPROVAL', 'REJECTED'] && incoming().status == 'PENDING_APPROVAL' &&
+            incoming().lockedCollateralKsh == 0 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'businessName', 'providerType', 'contactPerson', 'phone', 'email', 'location',
+              'description', 'servicesOffered', 'cashInFeePercent', 'cashOutFeePercent',
+              'feeDescription', 'minAmountKsh', 'maxAmountKsh', 'paymentMethods', 'logoUrl',
+              'cashInInstructions', 'cashOutInstructions', 'infoRequested', 'status', 'updatedAt'
+            ])) ||
           (existing().status == 'ACTIVE' && incoming().status == 'ACTIVE' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['totalCollateralKsh', 'availableCollateralKsh', 'lockedCollateralKsh', 'totalVolumeKsh', 'updatedAt']))
         );
-      allow delete: if false;
+      allow delete: if isValidId(providerId) && isAdmin();
+    }
+
+    match /providerApplications/{providerId} {
+      allow get: if isValidId(providerId) && isSignedIn() && (isOwner(providerId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isValidId(providerId) && isVerified() && isOwner(providerId) &&
+        isValidProviderApplication(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().status == 'PENDING_APPROVAL';
+      allow update: if isValidId(providerId) && isVerified() && isValidProviderApplication(incoming()) &&
+        incoming().uid == existing().uid && (
+          isAdmin() ||
+          (isOwner(providerId) && existing().status in ['PENDING_APPROVAL', 'REJECTED', 'ACTIVE'] &&
+            (incoming().status == existing().status || (existing().status in ['PENDING_APPROVAL', 'REJECTED'] && incoming().status == 'PENDING_APPROVAL')))
+        );
+      allow delete: if isValidId(providerId) && isAdmin();
     }
 
     match /escrowFunds/{fundId} {
       allow get: if isValidId(fundId);
-      allow list: if resource.data.status in ['ACTIVE', 'PAUSED'];
-      allow create: if isValidId(fundId) && isVerified() && isValidEscrowFund(incoming()) &&
-        incoming().providerUid == request.auth.uid &&
-        exists(/databases/$(database)/documents/escrowProviders/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/escrowProviders/$(request.auth.uid)).data.status == 'ACTIVE';
+      allow list: if resource.data.status in ['ACTIVE', 'PAUSED'] || isAdmin();
+      allow create: if isValidId(fundId) && isVerified() && isValidEscrowFund(incoming()) && (
+        isAdmin() ||
+        (incoming().providerUid == request.auth.uid &&
+          exists(/databases/$(database)/documents/escrowProviders/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/escrowProviders/$(request.auth.uid)).data.status == 'ACTIVE')
+      );
       allow update: if isValidId(fundId) && isVerified() && isValidEscrowFund(incoming()) &&
         incoming().providerUid == existing().providerUid && (
           isAdmin() ||
           isOwner(existing().providerUid) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['totalDepositedKsh', 'totalWithdrawnKsh'])
         );
-      allow delete: if false;
+      allow delete: if isValidId(fundId) && isAdmin();
     }
 
     match /escrowTransactions/{escrowTxId} {
@@ -604,19 +692,24 @@ service cloud.firestore {
       );
       allow create: if isValidId(escrowTxId) && isVerified() && isValidEscrowTransaction(incoming()) &&
         incoming().userUid == request.auth.uid &&
+        incoming().providerConfirmed == false &&
+        incoming().userConfirmed == false &&
+        incoming().status in ['PENDING', 'PENDING_PROVIDER'] &&
+        exists(/databases/$(database)/documents/escrowProviders/$(incoming().providerUid)) &&
+        get(/databases/$(database)/documents/escrowProviders/$(incoming().providerUid)).data.status == 'ACTIVE' &&
         exists(/databases/$(database)/documents/escrowFunds/$(incoming().fundId));
       allow update: if isValidId(escrowTxId) && isVerified() && isValidEscrowTransaction(incoming()) &&
         incoming().userUid == existing().userUid &&
         incoming().providerUid == existing().providerUid && (
           isAdmin() ||
-          (!(existing().status in ['COMPLETED', 'RESOLVED', 'DISPUTED', 'CANCELLED', 'REJECTED']) && (
+          (!(existing().status in ['COMPLETED', 'FAILED', 'RESOLVED', 'DISPUTED', 'CANCELLED', 'REJECTED']) && (
             (isOwner(existing().userUid) &&
               incoming().providerConfirmed == existing().providerConfirmed &&
               incoming().diff(existing()).affectedKeys().hasOnly(['userConfirmed', 'floatlinkReference', 'depositProofUrl', 'status', 'disputeReason', 'approvalHistory', 'updatedAt']) &&
               (incoming().status != 'COMPLETED' || (incoming().userConfirmed == true && existing().providerConfirmed == true))) ||
             (isOwner(existing().providerUid) &&
               incoming().userConfirmed == existing().userConfirmed &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['providerConfirmed', 'status', 'infoRequestedNote', 'rejectionReason', 'disputeReason', 'approvalHistory', 'updatedAt']) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['providerConfirmed', 'status', 'infoRequestedNote', 'rejectionReason', 'failureReason', 'disputeReason', 'approvalHistory', 'updatedAt']) &&
               (incoming().status != 'COMPLETED' || (existing().userConfirmed == true && incoming().providerConfirmed == true)))
           ))
         );
@@ -648,7 +741,7 @@ service cloud.firestore {
         (incoming().ownerUid == request.auth.uid || incoming().counterpartyUid == request.auth.uid || isAdmin());
       allow update: if isValidId(secretId) && isVerified() && isValidFloatlinkSecret(incoming()) &&
         (isOwner(existing().ownerUid) || isAdmin());
-      allow delete: if false;
+      allow delete: if isValidId(secretId) && isAdmin();
     }
 
     match /collateralHistory/{historyId} {

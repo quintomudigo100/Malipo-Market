@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
+import { doc, getDoc } from 'firebase/firestore';
 import { flexRender } from '@tanstack/react-table';
 import {
   legacyCreateColumnHelper as createColumnHelper,
@@ -17,15 +18,32 @@ import {
   ResponsiveContainer,
   CartesianGrid,
 } from 'recharts';
-import { CheckCircle2, XCircle, ShieldAlert, RefreshCw, FileText, Store, Package, Users, Trash2 } from 'lucide-react';
+import {
+  CheckCircle2,
+  XCircle,
+  ShieldAlert,
+  RefreshCw,
+  FileText,
+  Store,
+  Package,
+  Users,
+  Trash2,
+  Eye,
+  MessageCircleQuestion,
+  PauseCircle,
+  PlayCircle,
+  X,
+  Building2,
+} from 'lucide-react';
 import { toast } from 'sonner';
+import { db } from '../lib/firebase';
 import { formatKsh, PLATFORM_CAP_KSH, toDecimal } from '../lib/money';
 import {
   adminDeleteShop,
+  adminManageFundingProvider,
   adminModerateProduct,
   adminResolveEscrowFundDispute,
   adminResolveOrderDispute,
-  adminReviewProvider,
   adminSetShopStatus,
   adminSetUserStatus,
 } from '../lib/malipoEngine';
@@ -39,6 +57,7 @@ import type {
   Order,
   PlatformMonetaryState,
   Product,
+  ProviderApplication,
   Shop,
   UserProfile,
 } from '../types/malipo';
@@ -84,6 +103,13 @@ export const TreasuryAdminView: React.FC<Props> = ({
   const [activeDispute, setActiveDispute] = useState<DisputeCase | null>(null);
   const [disputeFilter, setDisputeFilter] = useState<string>('ALL');
   const [auditSearch, setAuditSearch] = useState('');
+  const [providerStatusFilter, setProviderStatusFilter] = useState<
+    'PENDING_APPROVAL' | 'ACTIVE' | 'REJECTED' | 'SUSPENDED' | 'ALL'
+  >('PENDING_APPROVAL');
+  const [reviewProviderTarget, setReviewProviderTarget] = useState<EscrowProvider | null>(null);
+  const [reviewAppDetails, setReviewAppDetails] = useState<ProviderApplication | null>(null);
+  const [reviewAppLoading, setReviewAppLoading] = useState(false);
+  const [providerAdminNote, setProviderAdminNote] = useState('');
   const auditScrollRef = useRef<HTMLDivElement | null>(null);
 
   const chartData = useMemo(() => {
@@ -106,6 +132,10 @@ export const TreasuryAdminView: React.FC<Props> = ({
   }, [monetary]);
 
   const pendingProviders = providers.filter((p) => p.status === 'PENDING_APPROVAL');
+  const filteredProviders = useMemo(() => {
+    if (providerStatusFilter === 'ALL') return providers;
+    return providers.filter((p) => p.status === providerStatusFilter);
+  }, [providers, providerStatusFilter]);
   const disputedOrders = orders.filter((o) => o.status === 'DISPUTED' || o.status === 'UNDER_REVIEW');
   const disputedEscrows = escrowTxs.filter((e) => e.status === 'DISPUTED');
 
@@ -236,21 +266,77 @@ export const TreasuryAdminView: React.FC<Props> = ({
     toast.success('Centralized ledger reconciliation completed');
   };
 
-  const handleProviderDecision = async (providerUid: string, approve: boolean) => {
+  const openProviderReview = async (prov: EscrowProvider) => {
+    setReviewProviderTarget(prov);
+    setReviewAppDetails(null);
+    setProviderAdminNote(prov.adminNote || '');
+    setReviewAppLoading(true);
+    try {
+      const snap = await getDoc(doc(db, 'providerApplications', prov.uid));
+      if (snap.exists()) {
+        setReviewAppDetails(snap.data() as ProviderApplication);
+      }
+    } catch {
+      toast.error('Unable to load private verification documents');
+    } finally {
+      setReviewAppLoading(false);
+    }
+  };
+
+  const handleProviderManage = async (
+    providerUid: string,
+    action: 'APPROVE' | 'REJECT' | 'REQUEST_INFO' | 'SUSPEND' | 'REACTIVATE' | 'REMOVE',
+    noteOverride?: string
+  ) => {
     if (!profile) return;
+    const noteToSend = (noteOverride ?? providerAdminNote).trim();
+    if ((action === 'REQUEST_INFO' || action === 'REJECT') && !noteToSend) {
+      toast.error('Please enter a note or reason before submitting.');
+      return;
+    }
     setBusyId(providerUid);
     try {
-      const txCode = await adminReviewProvider(profile.uid, profile.fullName, providerUid, approve);
-      toast.success(
-        approve
-          ? `Provider approved (${txCode})`
-          : `Provider rejected and KSH 10,000 refunded (${txCode})`
-      );
+      const txCode = await adminManageFundingProvider({
+        adminUid: profile.uid,
+        adminLabel: profile.fullName,
+        providerUid,
+        action,
+        note: noteToSend,
+      });
+      const labels: Record<typeof action, string> = {
+        APPROVE: `Provider approved and published (${txCode})`,
+        REJECT: `Provider application rejected (${txCode})`,
+        REQUEST_INFO: `Requested more information (${txCode})`,
+        SUSPEND: `Provider suspended and hidden from directory (${txCode})`,
+        REACTIVATE: `Provider reactivated and published (${txCode})`,
+        REMOVE: `Provider removed (${txCode})`,
+      };
+      toast.success(labels[action]);
+      if (reviewProviderTarget?.uid === providerUid) {
+        setReviewProviderTarget(null);
+        setReviewAppDetails(null);
+        setProviderAdminNote('');
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Action failed');
     } finally {
       setBusyId(null);
     }
+  };
+
+  const safeDocPreviewSrc = (url?: string): string | null => {
+    if (!url) return null;
+    const trimmed = url.trim();
+    if (
+      trimmed.startsWith('data:image/jpeg;base64,') ||
+      trimmed.startsWith('data:image/png;base64,') ||
+      trimmed.startsWith('data:image/webp;base64,') ||
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('http://')
+    ) {
+      return trimmed;
+    }
+    return null;
   };
 
   const handleOrderDispute = async (
@@ -460,45 +546,161 @@ export const TreasuryAdminView: React.FC<Props> = ({
         <div className="space-y-6 pt-4 border-t border-slate-200">
           <h2 className="text-xl font-semibold text-slate-900">Administrator Governance & Disputes</h2>
 
-          {/* Pending Escrow Providers */}
+          {/* Funding Provider Applications & Directory */}
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-            <h3 className="text-base font-semibold text-slate-900">
-              Pending Escrow Provider Applications ({pendingProviders.length})
-            </h3>
-            {pendingProviders.length === 0 ? (
-              <p className="text-xs text-slate-500">No provider applications awaiting review.</p>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {pendingProviders.map((p) => (
-                  <div key={p.uid} className="py-3 flex flex-wrap items-center justify-between gap-4 text-sm">
-                    <div>
-                      <p className="font-semibold text-slate-900">{p.businessName}</p>
-                      <p className="text-xs text-slate-500 font-mono-num">
-                        {p.userId} · Fee Paid {formatKsh(p.registrationFeeKsh)} · Initial Collateral {formatKsh(p.totalCollateralKsh)}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={busyId === p.uid}
-                        onClick={() => handleProviderDecision(p.uid, true)}
-                        className="px-3.5 py-1.5 bg-emerald-700 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Approve</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyId === p.uid}
-                        onClick={() => handleProviderDecision(p.uid, false)}
-                        className="px-3.5 py-1.5 bg-red-600 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        <span>Reject & Refund KSH 10,000</span>
-                      </button>
-                    </div>
-                  </div>
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Funding Provider Applications & Directory ({providers.length})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {pendingProviders.length} pending review · Approved providers are published automatically in Cash In / Cash Out.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+                {(
+                  [
+                    ['PENDING_APPROVAL', `Pending (${pendingProviders.length})`],
+                    ['ACTIVE', `Active (${providers.filter((p) => p.status === 'ACTIVE').length})`],
+                    ['REJECTED', 'Rejected'],
+                    ['SUSPENDED', 'Suspended'],
+                    ['ALL', 'All'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setProviderStatusFilter(key)}
+                    className={`px-3 py-1 text-xs font-medium rounded-md whitespace-nowrap ${
+                      providerStatusFilter === key
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    {label}
+                  </button>
                 ))}
+              </div>
+            </div>
+
+            {filteredProviders.length === 0 ? (
+              <p className="text-xs text-slate-500 py-4">
+                No funding providers match this status filter.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th className="py-2.5 px-3">Provider</th>
+                      <th className="py-2.5 px-3">Services & Fees</th>
+                      <th className="py-2.5 px-3">Location / Contact</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredProviders.map((p) => (
+                      <tr key={p.uid}>
+                        <td className="py-3 px-3">
+                          <div className="flex items-center gap-2.5">
+                            {p.logoUrl ? (
+                              <img
+                                src={p.logoUrl}
+                                alt={p.businessName}
+                                className="w-8 h-8 rounded-md object-cover border border-slate-200 shrink-0"
+                              />
+                            ) : (
+                              <div className="w-8 h-8 rounded-md bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-500 shrink-0">
+                                <Building2 className="w-4 h-4" />
+                              </div>
+                            )}
+                            <div>
+                              <p className="font-semibold text-slate-900">{p.businessName}</p>
+                              <p className="text-[11px] text-slate-500">
+                                {p.providerType || 'Provider'} · {p.userId}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-slate-700 font-mono-num">
+                          <p className="font-medium font-sans">
+                            {p.servicesOffered === 'CASH_IN'
+                              ? 'Cash In Only'
+                              : p.servicesOffered === 'CASH_OUT'
+                                ? 'Cash Out Only'
+                                : 'Cash In & Cash Out'}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            In {p.cashInFeePercent ?? 0}% · Out {p.cashOutFeePercent ?? 0}%
+                          </p>
+                        </td>
+                        <td className="py-3 px-3 text-slate-600">
+                          <p>{p.location || '—'}</p>
+                          <p className="text-[11px] text-slate-500">
+                            {p.phone || p.email || '—'}
+                          </p>
+                        </td>
+                        <td className="py-3 px-3">
+                          <span
+                            className={`font-semibold ${
+                              p.status === 'ACTIVE'
+                                ? 'text-emerald-700'
+                                : p.status === 'PENDING_APPROVAL'
+                                  ? 'text-amber-700'
+                                  : 'text-red-700'
+                            }`}
+                          >
+                            {p.infoRequested ? 'INFO REQUESTED' : p.status.replaceAll('_', ' ')}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-right">
+                          <div className="inline-flex flex-wrap justify-end items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openProviderReview(p)}
+                              className="px-2.5 py-1 border border-slate-200 rounded-md text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
+                            >
+                              <Eye className="w-3 h-3" />
+                              Review
+                            </button>
+                            {p.status === 'ACTIVE' && (
+                              <button
+                                type="button"
+                                disabled={busyId === p.uid}
+                                onClick={() => handleProviderManage(p.uid, 'SUSPEND')}
+                                className="px-2.5 py-1 border border-amber-300 text-amber-800 rounded-md hover:bg-amber-50 inline-flex items-center gap-1 disabled:opacity-50"
+                              >
+                                <PauseCircle className="w-3 h-3" />
+                                Suspend
+                              </button>
+                            )}
+                            {p.status === 'SUSPENDED' && (
+                              <button
+                                type="button"
+                                disabled={busyId === p.uid}
+                                onClick={() => handleProviderManage(p.uid, 'REACTIVATE')}
+                                className="px-2.5 py-1 bg-emerald-700 text-white rounded-md hover:bg-emerald-800 inline-flex items-center gap-1 disabled:opacity-50"
+                              >
+                                <PlayCircle className="w-3 h-3" />
+                                Reactivate
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busyId === p.uid}
+                              onClick={() => handleProviderManage(p.uid, 'REMOVE')}
+                              className="px-2.5 py-1 border border-red-200 text-red-600 rounded-md hover:bg-red-50 inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Remove
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
@@ -937,6 +1139,210 @@ export const TreasuryAdminView: React.FC<Props> = ({
           isAdmin={isAdmin}
           onClose={() => setActiveDispute(null)}
         />
+      )}
+
+      {/* Provider Application Review Modal */}
+      {reviewProviderTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full max-h-[92vh] overflow-y-auto p-6 space-y-5">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="text-xs text-slate-500">Funding Provider Review</p>
+                <h3 className="text-xl font-semibold text-slate-900">
+                  {reviewProviderTarget.businessName}
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {reviewProviderTarget.providerType || 'Provider'} · {reviewProviderTarget.userId} ·{' '}
+                  <strong className="text-slate-900">{reviewProviderTarget.status}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewProviderTarget(null)}
+                className="p-1.5 border border-slate-200 rounded-lg text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 border border-slate-200 rounded-lg p-4">
+              <p>
+                <span className="text-slate-500">Contact Person:</span>{' '}
+                <strong>{reviewProviderTarget.contactPerson || '—'}</strong>
+              </p>
+              <p>
+                <span className="text-slate-500">Phone:</span>{' '}
+                <strong>{reviewProviderTarget.phone || '—'}</strong>
+              </p>
+              <p>
+                <span className="text-slate-500">Email:</span>{' '}
+                <strong>{reviewProviderTarget.email || '—'}</strong>
+              </p>
+              <p>
+                <span className="text-slate-500">Location:</span>{' '}
+                <strong>{reviewProviderTarget.location || '—'}</strong>
+              </p>
+              <p>
+                <span className="text-slate-500">Services:</span>{' '}
+                <strong>{reviewProviderTarget.servicesOffered || 'BOTH'}</strong>
+              </p>
+              <p>
+                <span className="text-slate-500">Fees:</span>{' '}
+                <strong className="font-mono-num">
+                  In {reviewProviderTarget.cashInFeePercent ?? 0}% / Out{' '}
+                  {reviewProviderTarget.cashOutFeePercent ?? 0}%
+                </strong>
+              </p>
+              <p>
+                <span className="text-slate-500">Limits:</span>{' '}
+                <strong className="font-mono-num">
+                  {formatKsh(reviewProviderTarget.minAmountKsh ?? 100)} –{' '}
+                  {formatKsh(reviewProviderTarget.maxAmountKsh ?? 500000)}
+                </strong>
+              </p>
+              <p>
+                <span className="text-slate-500">Payment Methods:</span>{' '}
+                <strong>{(reviewProviderTarget.paymentMethods || []).join(', ') || '—'}</strong>
+              </p>
+              {reviewAppDetails?.settlementAccountMasked && (
+                <p className="sm:col-span-2">
+                  <span className="text-slate-500">Settlement Account (Masked):</span>{' '}
+                  <strong className="font-mono-num">
+                    {reviewAppDetails.settlementAccountMasked}
+                  </strong>
+                </p>
+              )}
+            </div>
+
+            {reviewProviderTarget.description && (
+              <div className="text-xs space-y-1">
+                <p className="font-semibold text-slate-900">Description</p>
+                <p className="text-slate-600 leading-relaxed">{reviewProviderTarget.description}</p>
+              </div>
+            )}
+
+            {reviewAppDetails?.additionalInfo && (
+              <div className="text-xs space-y-1">
+                <p className="font-semibold text-slate-900">Additional Information</p>
+                <p className="text-slate-600">{reviewAppDetails.additionalInfo}</p>
+              </div>
+            )}
+
+            {/* Private Verification Documents */}
+            <div className="space-y-2">
+              <p className="text-xs font-semibold text-slate-900">
+                Private Verification Documents
+              </p>
+              {reviewAppLoading ? (
+                <p className="text-xs text-slate-500">Loading private documents...</p>
+              ) : !reviewAppDetails?.verificationDocs?.length ? (
+                <p className="text-xs text-slate-500">No verification documents attached.</p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {reviewAppDetails.verificationDocs.map((vd, idx) => {
+                    const safeSrc = safeDocPreviewSrc(vd.dataUrl);
+                    return (
+                      <div
+                        key={`${vd.name}-${idx}`}
+                        className="border border-slate-200 rounded-lg overflow-hidden bg-slate-50"
+                      >
+                        {safeSrc ? (
+                          <img
+                            src={safeSrc}
+                            alt={vd.name}
+                            className="w-full h-32 object-cover"
+                          />
+                        ) : (
+                          <div className="h-32 flex items-center justify-center text-[11px] text-slate-500">
+                            Preview unavailable
+                          </div>
+                        )}
+                        <p className="p-2 text-[11px] text-slate-700 truncate">{vd.name}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Administrator Note / Reason (Required for Reject & Request Info)
+              </label>
+              <textarea
+                rows={2}
+                value={providerAdminNote}
+                onChange={(e) => setProviderAdminNote(e.target.value)}
+                placeholder="Enter feedback, approval note, or reason..."
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              {reviewProviderTarget.status !== 'ACTIVE' && (
+                <button
+                  type="button"
+                  disabled={busyId === reviewProviderTarget.uid}
+                  onClick={() =>
+                    handleProviderManage(
+                      reviewProviderTarget.uid,
+                      reviewProviderTarget.status === 'SUSPENDED' ? 'REACTIVATE' : 'APPROVE'
+                    )
+                  }
+                  className="px-4 py-2 bg-emerald-700 text-white text-xs font-medium rounded-lg hover:bg-emerald-800 inline-flex items-center gap-1 disabled:opacity-50"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>
+                    {reviewProviderTarget.status === 'SUSPENDED' ? 'Reactivate' : 'Approve & Publish'}
+                  </span>
+                </button>
+              )}
+              {reviewProviderTarget.status === 'PENDING_APPROVAL' && (
+                <button
+                  type="button"
+                  disabled={busyId === reviewProviderTarget.uid}
+                  onClick={() => handleProviderManage(reviewProviderTarget.uid, 'REQUEST_INFO')}
+                  className="px-3.5 py-2 border border-amber-300 bg-amber-50 text-amber-900 text-xs font-medium rounded-lg hover:bg-amber-100 inline-flex items-center gap-1 disabled:opacity-50"
+                >
+                  <MessageCircleQuestion className="w-3.5 h-3.5" />
+                  <span>Request Info</span>
+                </button>
+              )}
+              {reviewProviderTarget.status !== 'REJECTED' &&
+                reviewProviderTarget.status !== 'ACTIVE' && (
+                  <button
+                    type="button"
+                    disabled={busyId === reviewProviderTarget.uid}
+                    onClick={() => handleProviderManage(reviewProviderTarget.uid, 'REJECT')}
+                    className="px-3.5 py-2 bg-red-600 text-white text-xs font-medium rounded-lg hover:bg-red-700 inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>Reject</span>
+                  </button>
+                )}
+              {reviewProviderTarget.status === 'ACTIVE' && (
+                <button
+                  type="button"
+                  disabled={busyId === reviewProviderTarget.uid}
+                  onClick={() => handleProviderManage(reviewProviderTarget.uid, 'SUSPEND')}
+                  className="px-3.5 py-2 border border-amber-300 text-amber-800 text-xs font-medium rounded-lg hover:bg-amber-50 inline-flex items-center gap-1 disabled:opacity-50"
+                >
+                  <PauseCircle className="w-3.5 h-3.5" />
+                  <span>Suspend</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busyId === reviewProviderTarget.uid}
+                onClick={() => handleProviderManage(reviewProviderTarget.uid, 'REMOVE')}
+                className="px-3.5 py-2 border border-red-200 text-red-700 text-xs font-medium rounded-lg hover:bg-red-50 inline-flex items-center gap-1 disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Remove</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

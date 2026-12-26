@@ -211,12 +211,31 @@
     },
     "EscrowProvider": {
       "title": "EscrowProvider",
-      "description": "Escrow (Fund) Provider registration, approval status, and collateral accounting.",
+      "description": "Verified Funding Provider directory profile, approval status, services, fees, and collateral accounting.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
         "userId": { "type": "string", "maxLength": 64 },
         "businessName": { "type": "string", "maxLength": 120 },
+        "providerType": { "type": "string", "maxLength": 64 },
+        "contactPerson": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 160 },
+        "location": { "type": "string", "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "servicesOffered": { "type": "string", "enum": ["CASH_IN", "CASH_OUT", "BOTH"], "maxLength": 16 },
+        "cashInFeePercent": { "type": "number" },
+        "cashOutFeePercent": { "type": "number" },
+        "feeDescription": { "type": "string", "maxLength": 300 },
+        "minAmountKsh": { "type": "number" },
+        "maxAmountKsh": { "type": "number" },
+        "paymentMethods": { "type": "array" },
+        "logoUrl": { "type": "string", "maxLength": 250000 },
+        "cashInInstructions": { "type": "string", "maxLength": 600 },
+        "cashOutInstructions": { "type": "string", "maxLength": 600 },
+        "defaultFundId": { "type": "string", "maxLength": 64 },
+        "infoRequested": { "type": "boolean" },
+        "adminNote": { "type": "string", "maxLength": 500 },
         "status": { "type": "string", "enum": ["PENDING_APPROVAL", "ACTIVE", "REJECTED", "SUSPENDED"], "maxLength": 24 },
         "registrationFeeKsh": { "type": "number" },
         "totalCollateralKsh": { "type": "number" },
@@ -230,6 +249,41 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "userId", "businessName", "status", "registrationFeeKsh", "totalCollateralKsh", "availableCollateralKsh", "lockedCollateralKsh"]
+    },
+    "ProviderApplication": {
+      "title": "ProviderApplication",
+      "description": "Private Funding Provider verification dossier and submitted compliance documents accessible only to applicant and admins.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 64 },
+        "businessName": { "type": "string", "maxLength": 120 },
+        "providerType": { "type": "string", "maxLength": 64 },
+        "contactPerson": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 160 },
+        "location": { "type": "string", "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "servicesOffered": { "type": "string", "enum": ["CASH_IN", "CASH_OUT", "BOTH"], "maxLength": 16 },
+        "cashInFeePercent": { "type": "number" },
+        "cashOutFeePercent": { "type": "number" },
+        "feeDescription": { "type": "string", "maxLength": 300 },
+        "minAmountKsh": { "type": "number" },
+        "maxAmountKsh": { "type": "number" },
+        "paymentMethods": { "type": "array" },
+        "logoUrl": { "type": "string", "maxLength": 250000 },
+        "cashInInstructions": { "type": "string", "maxLength": 600 },
+        "cashOutInstructions": { "type": "string", "maxLength": 600 },
+        "settlementAccountMasked": { "type": "string", "maxLength": 120 },
+        "additionalInfo": { "type": "string", "maxLength": 1000 },
+        "verificationDocs": { "type": "array" },
+        "status": { "type": "string", "enum": ["PENDING_APPROVAL", "ACTIVE", "REJECTED", "SUSPENDED"], "maxLength": 24 },
+        "infoRequested": { "type": "boolean" },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "userId", "businessName", "providerType", "contactPerson", "phone", "email", "location", "servicesOffered", "status"]
     },
     "EscrowFund": {
       "title": "EscrowFund",
@@ -281,15 +335,20 @@
         "floatlinkReference": { "type": "string", "maxLength": 120 },
         "userConfirmed": { "type": "boolean" },
         "providerConfirmed": { "type": "boolean" },
+        "payoutDetailsSummary": { "type": "string", "maxLength": 200 },
+        "paymentMethod": { "type": "string", "maxLength": 80 },
+        "failureReason": { "type": "string", "maxLength": 500 },
         "status": {
           "type": "string",
           "enum": [
             "PENDING",
             "PENDING_PROVIDER",
+            "PROCESSING",
             "PROVIDER_APPROVED",
             "INFO_REQUESTED",
             "PARTIAL_CONFIRMED",
             "COMPLETED",
+            "FAILED",
             "CANCELLED",
             "REJECTED",
             "DISPUTED",
@@ -540,7 +599,11 @@
     },
     "/escrowProviders/{providerId}": {
       "schema": { "$ref": "#/entities/EscrowProvider" },
-      "description": "Escrow (Fund) Provider accounts and collateral totals."
+      "description": "Approved public funding provider profiles and admin-reviewed statuses."
+    },
+    "/providerApplications/{providerId}": {
+      "schema": { "$ref": "#/entities/ProviderApplication" },
+      "description": "Private funding provider verification documents and compliance notes."
     },
     "/escrowFunds/{fundId}": {
       "schema": { "$ref": "#/entities/EscrowFund" },

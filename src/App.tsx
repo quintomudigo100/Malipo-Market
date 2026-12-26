@@ -20,12 +20,10 @@ import {
   ensureUserAccount,
   initializePlatformCatalogOnce,
   isBootstrapAdminEmail,
+  purgeLegacyDemoProvidersOnce,
   purgeLegacyDemoRecordsOnce,
 } from './lib/malipoEngine';
-import {
-  buildSeedProviderAndFunds,
-  INITIAL_CATEGORIES,
-} from './data/kenyaCatalog';
+import { INITIAL_CATEGORIES } from './data/kenyaCatalog';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthModal } from './components/AuthModal';
 import { MarketView } from './components/MarketView';
@@ -51,6 +49,7 @@ import type {
   Order,
   PlatformMonetaryState,
   Product,
+  ProviderApplication,
   ReviewItem,
   Shop,
   UserProfile,
@@ -90,7 +89,7 @@ export default function App() {
   const [adminProducts, setAdminProducts] = useState<Product[]>([]);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
-  const [funds, setFunds] = useState<EscrowFund[]>(() => buildSeedProviderAndFunds('seed_admin').funds);
+  const [funds, setFunds] = useState<EscrowFund[]>([]);
 
   const shops = useMemo(() => {
     const merged = new Map<string, Shop>();
@@ -143,7 +142,9 @@ export default function App() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [disputes, setDisputes] = useState<DisputeCase[]>([]);
   const [escrowTxs, setEscrowTxs] = useState<EscrowTransaction[]>([]);
+  const [activeProviders, setActiveProviders] = useState<EscrowProvider[]>([]);
   const [myProvider, setMyProvider] = useState<EscrowProvider | null>(null);
+  const [myProviderApp, setMyProviderApp] = useState<ProviderApplication | null>(null);
   const [allProviders, setAllProviders] = useState<EscrowProvider[]>([]);
   const [collateralHistory, setCollateralHistory] = useState<CollateralHistory[]>([]);
   const [ledgerTxs, setLedgerTxs] = useState<LedgerTransaction[]>([]);
@@ -192,6 +193,12 @@ export default function App() {
           if (purged.deletedShops > 0 || purged.deletedProducts > 0) {
             toast.success(
               `Removed ${purged.deletedShops} legacy demo shops and ${purged.deletedProducts} demo products`
+            );
+          }
+          const purgedProv = await purgeLegacyDemoProvidersOnce(user);
+          if (purgedProv.deletedProviders > 0 || purgedProv.deletedFunds > 0) {
+            toast.success(
+              `Removed ${purgedProv.deletedProviders} legacy demo funding provider(s) and ${purgedProv.deletedFunds} demo fund(s)`
             );
           }
         }
@@ -302,12 +309,18 @@ export default function App() {
       }
     );
 
-    const unsubFunds = onSnapshot(
-      query(collection(db, 'escrowFunds'), where('status', 'in', ['ACTIVE', 'PAUSED']), limit(50)),
+    const unsubActiveProviders = onSnapshot(
+      query(collection(db, 'escrowProviders'), where('status', '==', 'ACTIVE'), limit(100)),
       (snap) => {
-        if (!snap.empty) {
-          setFunds(snap.docs.map((d) => d.data() as EscrowFund));
-        }
+        setActiveProviders(snap.docs.map((d) => d.data() as EscrowProvider));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'escrowProviders')
+    );
+
+    const unsubFunds = onSnapshot(
+      query(collection(db, 'escrowFunds'), where('status', 'in', ['ACTIVE', 'PAUSED']), limit(100)),
+      (snap) => {
+        setFunds(snap.docs.map((d) => d.data() as EscrowFund));
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'escrowFunds')
     );
@@ -332,6 +345,7 @@ export default function App() {
       unsubCats();
       unsubShops();
       unsubProducts();
+      unsubActiveProviders();
       unsubFunds();
       unsubReviews();
       unsubMon();
@@ -345,6 +359,7 @@ export default function App() {
       setDisputes([]);
       setEscrowTxs([]);
       setMyProvider(null);
+      setMyProviderApp(null);
       setAllProviders([]);
       setCollateralHistory([]);
       setLedgerTxs([]);
@@ -410,6 +425,16 @@ export default function App() {
           setMyProvider(snap.exists() ? (snap.data() as EscrowProvider) : null);
         },
         (err) => handleFirestoreError(err, OperationType.GET, `escrowProviders/${uid}`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'providerApplications', uid),
+        (snap) => {
+          setMyProviderApp(snap.exists() ? (snap.data() as ProviderApplication) : null);
+        },
+        (err) => handleFirestoreError(err, OperationType.GET, `providerApplications/${uid}`)
       )
     );
 
@@ -809,8 +834,10 @@ export default function App() {
             />
           ) : route === 'escrow' ? (
             <FloatlinkEscrowView
+              activeProviders={activeProviders}
               funds={funds}
               myProvider={myProvider}
+              myProviderApp={myProviderApp}
               escrowTxs={escrowTxs}
               collateralHistory={collateralHistory}
               profile={profile}

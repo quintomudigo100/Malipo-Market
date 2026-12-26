@@ -22,7 +22,9 @@ import {
 import {
   emitRealtimeEvent,
   fetchClientMeta,
+  validateCashRequestApi,
   validateProductGuardApi,
+  validateProviderApplicationApi,
   validateShopCreateApi,
 } from './apiClient';
 import { PENDING_DELIVERY_STATUSES, POLEPOLE_LOCK_MESSAGE } from './productProtection';
@@ -41,9 +43,10 @@ import {
   toNumber,
 } from './money';
 import {
-  buildSeedProviderAndFunds,
   INITIAL_CATEGORIES,
+  LEGACY_DEMO_FUND_IDS,
   LEGACY_DEMO_PRODUCT_IDS,
+  LEGACY_DEMO_PROVIDER_NAMES,
   LEGACY_DEMO_SHOP_IDS,
 } from '../data/kenyaCatalog';
 import type {
@@ -63,6 +66,9 @@ import type {
   PlatformMonetaryState,
   Product,
   ProductSnapshot,
+  ProviderApplication,
+  ProviderServiceType,
+  ProviderVerificationDoc,
   Shop,
   UserProfile,
   Wallet,
@@ -193,42 +199,27 @@ export async function initializePlatformCatalogOnce(adminUser: FirebaseUser): Pr
     const meta = await fetchClientMeta();
     const batch = writeBatch(db);
     const now = nowIso();
-    const { provider, funds } = buildSeedProviderAndFunds(adminUser.uid);
 
-    // Seed marketplace categories only — zero demo shops or demo products.
+    // Seed marketplace categories and zero-demo monetary baseline only.
+    // Zero demo shops, zero demo products, and zero demo funding providers.
     for (const cat of INITIAL_CATEGORIES) {
       batch.set(doc(db, 'categories', cat.id), cat);
     }
 
-    batch.set(doc(db, 'escrowProviders', adminUser.uid), provider);
-    for (const fund of funds) {
-      batch.set(doc(db, 'escrowFunds', fund.id), fund);
-      batch.set(doc(db, 'floatlinkSecrets', `fund_${fund.id}`), {
-        id: `fund_${fund.id}`,
-        ownerUid: adminUser.uid,
-        fundId: fund.id,
-        floatlinkAccount: fund.id === 'fund_savannah_express' ? 'FL-NBO-7749-882' : 'FL-MBA-3021-419',
-        floatlinkAccountName: 'Savannah FloatLink Settlement Desk Ltd',
-        instructions:
-          'Send exact KSH amount via FloatLink Transfer using your Escrow Code as payment reference, then upload proof or confirm.',
-      });
-    }
-
     const monetary: PlatformMonetaryState = {
       capLimitKsh: 1_000_000_000_000,
-      totalInPlatformKsh: 505000,
+      totalInPlatformKsh: 0,
       totalInWalletsKsh: 0,
       totalMarketplaceEscrowKsh: 0,
-      totalProviderCollateralKsh: 500000,
-      totalTreasuryKsh: 5000,
+      totalProviderCollateralKsh: 0,
+      totalTreasuryKsh: 0,
       marketplaceFeeRevenueKsh: 0,
-      providerRegRevenueKsh: 5000,
-      platformIncentivesUsedKsh: 50000,
+      providerRegRevenueKsh: 0,
+      platformIncentivesUsedKsh: 0,
       updatedAt: now,
     };
     batch.set(monRef, monetary);
 
-    batch.set(doc(db, 'users', adminUser.uid), { isProvider: true, updatedAt: now }, { merge: true });
     batch.set(doc(db, 'auditLogs', `log_init_${Date.now()}`), {
       id: `log_init_${Date.now()}`,
       actorUid: adminUser.uid,
@@ -236,7 +227,7 @@ export async function initializePlatformCatalogOnce(adminUser: FirebaseUser): Pr
       action: 'PLATFORM_CATALOG_INITIALIZED',
       targetType: 'PLATFORM',
       targetId: 'global',
-      summary: 'Initialized 14 marketplace categories and FloatLink treasury baseline (zero demo shops or products).',
+      summary: 'Initialized 14 marketplace categories and clean KSH treasury baseline (zero demo shops, products, or funding providers).',
       previousStatus: 'UNINITIALIZED',
       newStatus: 'ACTIVE',
       device: meta.device,
@@ -249,6 +240,128 @@ export async function initializePlatformCatalogOnce(adminUser: FirebaseUser): Pr
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'platformMonetaryState/global');
+  }
+}
+
+/**
+ * One-time idempotent cleanup removing strictly legacy demonstration funding providers
+ * and demo funds seeded by earlier versions of Malipo Market.
+ * Never deletes genuine user accounts, real provider applications, or transactions.
+ */
+export async function purgeLegacyDemoProvidersOnce(adminUser: FirebaseUser): Promise<{
+  deletedProviders: number;
+  deletedFunds: number;
+}> {
+  if (!isBootstrapAdminEmail(adminUser.email)) {
+    return { deletedProviders: 0, deletedFunds: 0 };
+  }
+
+  const sentinelRef = doc(db, 'auditLogs', 'log_demo_provider_cleanup_v1');
+  try {
+    const sentinelSnap = await getDoc(sentinelRef);
+    if (sentinelSnap.exists()) {
+      return { deletedProviders: 0, deletedFunds: 0 };
+    }
+
+    const demoNameSet = new Set(LEGACY_DEMO_PROVIDER_NAMES.map((n) => n.toLowerCase()));
+    let deletedFunds = 0;
+    let deletedProviders = 0;
+    let removedCollateral = 0;
+    let removedRegFee = 0;
+    let removedIncentives = 0;
+
+    // 1. Delete exact legacy demo funds and their secret records
+    for (const fundId of LEGACY_DEMO_FUND_IDS) {
+      const fRef = doc(db, 'escrowFunds', fundId);
+      const fSnap = await getDoc(fRef);
+      if (fSnap.exists()) {
+        await deleteDoc(fRef);
+        deletedFunds += 1;
+      }
+      const sRef = doc(db, 'floatlinkSecrets', `fund_${fundId}`);
+      const sSnap = await getDoc(sRef);
+      if (sSnap.exists()) {
+        await deleteDoc(sRef);
+      }
+    }
+
+    // 2. Delete legacy demo provider profiles ONLY if matching exact demo name and zero real transactions
+    const provSnap = await getDocs(collection(db, 'escrowProviders'));
+    for (const pDoc of provSnap.docs) {
+      const prov = pDoc.data() as EscrowProvider;
+      if (!demoNameSet.has((prov.businessName || '').toLowerCase())) continue;
+      const txSnap = await getDocs(
+        query(collection(db, 'escrowTransactions'), where('providerUid', '==', prov.uid))
+      );
+      if (!txSnap.empty) continue; // Preserve if any real transactions exist
+
+      removedCollateral += Number(prov.totalCollateralKsh || 0);
+      removedRegFee += Number(prov.registrationFeeKsh || 0);
+      removedIncentives += Number(prov.platformContributedKsh || 0);
+      await deleteDoc(pDoc.ref);
+      deletedProviders += 1;
+
+      if (prov.uid === adminUser.uid) {
+        await updateDoc(doc(db, 'users', adminUser.uid), {
+          isProvider: false,
+          updatedAt: nowIso(),
+        });
+      }
+    }
+
+    // 3. Reconcile platform monetary state if demo baseline was removed
+    if (deletedProviders > 0) {
+      const monRef = doc(db, 'platformMonetaryState', 'global');
+      const monSnap = await getDoc(monRef);
+      if (monSnap.exists()) {
+        const mon = monSnap.data() as PlatformMonetaryState;
+        const deltaTotal = removedCollateral + removedRegFee;
+        await updateDoc(monRef, {
+          totalInPlatformKsh: toNumber(Decimal.max(0, toDecimal(mon.totalInPlatformKsh).minus(deltaTotal))),
+          totalProviderCollateralKsh: toNumber(
+            Decimal.max(0, toDecimal(mon.totalProviderCollateralKsh).minus(removedCollateral))
+          ),
+          totalTreasuryKsh: toNumber(Decimal.max(0, toDecimal(mon.totalTreasuryKsh).minus(removedRegFee))),
+          providerRegRevenueKsh: toNumber(
+            Decimal.max(0, toDecimal(mon.providerRegRevenueKsh || 0).minus(removedRegFee))
+          ),
+          platformIncentivesUsedKsh: toNumber(
+            Decimal.max(0, toDecimal(mon.platformIncentivesUsedKsh || 0).minus(removedIncentives))
+          ),
+          updatedAt: nowIso(),
+        });
+      }
+    }
+
+    const meta = await fetchClientMeta();
+    await setDoc(sentinelRef, {
+      id: 'log_demo_provider_cleanup_v1',
+      actorUid: adminUser.uid,
+      actorLabel: adminUser.email || 'Admin',
+      action: 'LEGACY_DEMO_PROVIDERS_PURGED',
+      targetType: 'PLATFORM',
+      targetId: 'global',
+      summary: `Removed ${deletedProviders} legacy demo funding provider(s) and ${deletedFunds} demo fund(s). Genuine users, applications, and transactions preserved.`,
+      previousStatus: 'SEEDED',
+      newStatus: 'REAL_PROVIDERS_ONLY',
+      device: meta.device,
+      ip: meta.ip,
+      createdAt: nowIso(),
+    });
+
+    if (deletedProviders > 0 || deletedFunds > 0) {
+      void emitRealtimeEvent({
+        topic: 'provider',
+        event: 'escrow:updated',
+        actorUid: adminUser.uid,
+        broadcastMarket: true,
+        payload: { demoProvidersPurged: true },
+      });
+    }
+
+    return { deletedProviders, deletedFunds };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'escrowProviders/escrowFunds');
   }
 }
 
@@ -2008,6 +2121,649 @@ export async function adminResolveOrderDispute(params: {
 
 // --- ESCROW PROVIDER & FLOATLINK WORKFLOWS ---
 
+export async function submitFundingProviderApplication(params: {
+  uid: string;
+  userId: string;
+  userLabel: string;
+  businessName: string;
+  providerType: string;
+  contactPerson: string;
+  phone: string;
+  email: string;
+  location: string;
+  description: string;
+  servicesOffered: ProviderServiceType;
+  cashInFeePercent: number;
+  cashOutFeePercent: number;
+  feeDescription?: string;
+  minAmountKsh: number;
+  maxAmountKsh: number;
+  paymentMethods: string[];
+  logoUrl?: string;
+  cashInInstructions?: string;
+  cashOutInstructions?: string;
+  settlementAccount?: string;
+  settlementAccountName?: string;
+  additionalInfo?: string;
+  verificationDocs?: ProviderVerificationDoc[];
+}): Promise<void> {
+  await validateProviderApplicationApi({
+    businessName: params.businessName,
+    providerType: params.providerType,
+    contactPerson: params.contactPerson,
+    phone: params.phone,
+    email: params.email,
+    location: params.location,
+    description: params.description,
+    servicesOffered: params.servicesOffered,
+    cashInFeePercent: Number(params.cashInFeePercent || 0),
+    cashOutFeePercent: Number(params.cashOutFeePercent || 0),
+    minAmountKsh: Number(params.minAmountKsh || 100),
+    maxAmountKsh: Number(params.maxAmountKsh || 500000),
+    paymentMethods: params.paymentMethods,
+  });
+
+  const meta = await fetchClientMeta();
+  const now = nowIso();
+  const maskedAcct = params.settlementAccount?.trim()
+    ? maskFloatlinkAccount(params.settlementAccount.trim())
+    : '';
+  const docs = (params.verificationDocs || []).slice(0, 5);
+  const provRef = doc(db, 'escrowProviders', params.uid);
+  const appRef = doc(db, 'providerApplications', params.uid);
+
+  try {
+    const existingSnap = await getDoc(provRef);
+    const existing = existingSnap.exists() ? (existingSnap.data() as EscrowProvider) : null;
+
+    if (existing && existing.status === 'ACTIVE') {
+      throw new Error('Your account is already an approved Funding Provider. Use your Provider Dashboard to update your business profile.');
+    }
+    if (existing && existing.status === 'SUSPENDED') {
+      throw new Error('Your provider account is currently suspended. Contact an administrator to request reactivation.');
+    }
+
+    const batch = writeBatch(db);
+    const providerDoc: EscrowProvider = {
+      uid: params.uid,
+      userId: params.userId,
+      businessName: params.businessName.trim().slice(0, 120),
+      providerType: params.providerType.trim().slice(0, 64),
+      contactPerson: params.contactPerson.trim().slice(0, 120),
+      phone: params.phone.trim().slice(0, 40),
+      email: params.email.trim().slice(0, 160),
+      location: params.location.trim().slice(0, 160),
+      description: params.description.trim().slice(0, 1000),
+      servicesOffered: params.servicesOffered,
+      cashInFeePercent: Math.max(0, Number(params.cashInFeePercent || 0)),
+      cashOutFeePercent: Math.max(0, Number(params.cashOutFeePercent || 0)),
+      feeDescription: (params.feeDescription || '').trim().slice(0, 300),
+      minAmountKsh: Math.max(1, Number(params.minAmountKsh || 100)),
+      maxAmountKsh: Math.max(Number(params.minAmountKsh || 100), Number(params.maxAmountKsh || 500000)),
+      paymentMethods: params.paymentMethods.slice(0, 10),
+      logoUrl: (params.logoUrl || '').slice(0, 250000),
+      cashInInstructions: (params.cashInInstructions || '').trim().slice(0, 600),
+      cashOutInstructions: (params.cashOutInstructions || '').trim().slice(0, 600),
+      infoRequested: false,
+      status: 'PENDING_APPROVAL',
+      registrationFeeKsh: existing ? existing.registrationFeeKsh : 0,
+      totalCollateralKsh: existing ? existing.totalCollateralKsh : 0,
+      availableCollateralKsh: existing ? existing.availableCollateralKsh : 0,
+      lockedCollateralKsh: 0,
+      platformContributedKsh: existing?.platformContributedKsh || 0,
+      discountedPurchasedKsh: existing?.discountedPurchasedKsh || 0,
+      totalVolumeKsh: existing?.totalVolumeKsh || 0,
+      rating: existing?.rating || 5.0,
+      registeredAt: existing?.registeredAt || now,
+      updatedAt: now,
+    };
+
+    const appDoc: ProviderApplication = {
+      uid: params.uid,
+      userId: params.userId,
+      businessName: providerDoc.businessName,
+      providerType: providerDoc.providerType || 'Registered Business',
+      contactPerson: providerDoc.contactPerson || params.userLabel,
+      phone: providerDoc.phone || '',
+      email: providerDoc.email || '',
+      location: providerDoc.location || '',
+      description: providerDoc.description || '',
+      servicesOffered: params.servicesOffered,
+      cashInFeePercent: providerDoc.cashInFeePercent || 0,
+      cashOutFeePercent: providerDoc.cashOutFeePercent || 0,
+      feeDescription: providerDoc.feeDescription || '',
+      minAmountKsh: providerDoc.minAmountKsh || 100,
+      maxAmountKsh: providerDoc.maxAmountKsh || 500000,
+      paymentMethods: providerDoc.paymentMethods || [],
+      logoUrl: providerDoc.logoUrl || '',
+      cashInInstructions: providerDoc.cashInInstructions || '',
+      cashOutInstructions: providerDoc.cashOutInstructions || '',
+      settlementAccountMasked: maskedAcct,
+      additionalInfo: (params.additionalInfo || '').trim().slice(0, 1000),
+      verificationDocs: docs,
+      status: 'PENDING_APPROVAL',
+      infoRequested: false,
+      submittedAt: existing?.registeredAt || now,
+      updatedAt: now,
+    };
+
+    if (existing) {
+      batch.update(provRef, {
+        businessName: providerDoc.businessName,
+        providerType: providerDoc.providerType,
+        contactPerson: providerDoc.contactPerson,
+        phone: providerDoc.phone,
+        email: providerDoc.email,
+        location: providerDoc.location,
+        description: providerDoc.description,
+        servicesOffered: providerDoc.servicesOffered,
+        cashInFeePercent: providerDoc.cashInFeePercent,
+        cashOutFeePercent: providerDoc.cashOutFeePercent,
+        feeDescription: providerDoc.feeDescription,
+        minAmountKsh: providerDoc.minAmountKsh,
+        maxAmountKsh: providerDoc.maxAmountKsh,
+        paymentMethods: providerDoc.paymentMethods,
+        logoUrl: providerDoc.logoUrl,
+        cashInInstructions: providerDoc.cashInInstructions,
+        cashOutInstructions: providerDoc.cashOutInstructions,
+        infoRequested: false,
+        status: 'PENDING_APPROVAL',
+        updatedAt: now,
+      });
+    } else {
+      batch.set(provRef, providerDoc);
+    }
+
+    batch.set(appRef, appDoc, { merge: true });
+
+    if (params.settlementAccount?.trim()) {
+      const defaultFundId = `fund_default_${params.uid}`;
+      batch.set(doc(db, 'floatlinkSecrets', `fund_${defaultFundId}`), {
+        id: `fund_${defaultFundId}`,
+        ownerUid: params.uid,
+        fundId: defaultFundId,
+        floatlinkAccount: params.settlementAccount.trim().slice(0, 160),
+        floatlinkAccountName: (params.settlementAccountName || params.businessName).trim().slice(0, 120),
+        instructions: (params.cashInInstructions || 'Send exact KSH amount using your Escrow Reference Code.').trim().slice(0, 400),
+      });
+    }
+
+    const nId = `ntf_${uidSuffix()}_app`;
+    batch.set(doc(db, 'notifications', nId), {
+      id: nId,
+      recipientUid: params.uid,
+      title: 'Funding Provider Application Submitted',
+      body: `Your application for ${providerDoc.businessName} has been submitted for administrator review. You will be notified once reviewed.`,
+      category: 'PROVIDER',
+      read: false,
+      createdAt: now,
+    });
+
+    const logId = `log_${uidSuffix()}_pa`;
+    batch.set(doc(db, 'auditLogs', logId), {
+      id: logId,
+      actorUid: params.uid,
+      actorLabel: params.userLabel,
+      action: existing ? 'PROVIDER_APPLICATION_UPDATED' : 'PROVIDER_APPLICATION_SUBMITTED',
+      targetType: 'PROVIDER',
+      targetId: params.uid,
+      summary: `${params.userLabel} submitted funding provider application for ${providerDoc.businessName} (${params.servicesOffered}).`,
+      previousStatus: existing?.status || 'NONE',
+      newStatus: 'PENDING_APPROVAL',
+      device: meta.device,
+      ip: meta.ip,
+      createdAt: now,
+    });
+
+    await batch.commit();
+
+    void emitRealtimeEvent({
+      topic: 'provider',
+      event: 'escrow:updated',
+      actorUid: params.uid,
+      targetUids: [params.uid],
+      payload: { providerUid: params.uid, status: 'PENDING_APPROVAL' },
+    });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('permission')) throw error;
+    handleFirestoreError(error, OperationType.WRITE, `escrowProviders/${params.uid}`);
+  }
+}
+
+export async function updateFundingProviderProfile(
+  providerUid: string,
+  actorLabel: string,
+  updates: {
+    businessName: string;
+    providerType: string;
+    contactPerson: string;
+    phone: string;
+    email: string;
+    location: string;
+    description: string;
+    servicesOffered: ProviderServiceType;
+    cashInFeePercent: number;
+    cashOutFeePercent: number;
+    feeDescription?: string;
+    minAmountKsh: number;
+    maxAmountKsh: number;
+    paymentMethods: string[];
+    logoUrl?: string;
+    cashInInstructions?: string;
+    cashOutInstructions?: string;
+  }
+): Promise<void> {
+  await validateProviderApplicationApi({
+    businessName: updates.businessName,
+    providerType: updates.providerType,
+    contactPerson: updates.contactPerson,
+    phone: updates.phone,
+    email: updates.email,
+    location: updates.location,
+    description: updates.description,
+    servicesOffered: updates.servicesOffered,
+    cashInFeePercent: Number(updates.cashInFeePercent || 0),
+    cashOutFeePercent: Number(updates.cashOutFeePercent || 0),
+    minAmountKsh: Number(updates.minAmountKsh || 100),
+    maxAmountKsh: Number(updates.maxAmountKsh || 500000),
+    paymentMethods: updates.paymentMethods,
+  });
+
+  const now = nowIso();
+  const defaultFundId = `fund_default_${providerUid}`;
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'escrowProviders', providerUid), {
+      businessName: updates.businessName.trim().slice(0, 120),
+      providerType: updates.providerType.trim().slice(0, 64),
+      contactPerson: updates.contactPerson.trim().slice(0, 120),
+      phone: updates.phone.trim().slice(0, 40),
+      email: updates.email.trim().slice(0, 160),
+      location: updates.location.trim().slice(0, 160),
+      description: updates.description.trim().slice(0, 1000),
+      servicesOffered: updates.servicesOffered,
+      cashInFeePercent: Math.max(0, Number(updates.cashInFeePercent || 0)),
+      cashOutFeePercent: Math.max(0, Number(updates.cashOutFeePercent || 0)),
+      feeDescription: (updates.feeDescription || '').trim().slice(0, 300),
+      minAmountKsh: Math.max(1, Number(updates.minAmountKsh || 100)),
+      maxAmountKsh: Math.max(Number(updates.minAmountKsh || 100), Number(updates.maxAmountKsh || 500000)),
+      paymentMethods: updates.paymentMethods.slice(0, 10),
+      logoUrl: (updates.logoUrl || '').slice(0, 250000),
+      cashInInstructions: (updates.cashInInstructions || '').trim().slice(0, 600),
+      cashOutInstructions: (updates.cashOutInstructions || '').trim().slice(0, 600),
+      updatedAt: now,
+    });
+
+    const fRef = doc(db, 'escrowFunds', defaultFundId);
+    const fSnap = await getDoc(fRef);
+    if (fSnap.exists()) {
+      batch.update(fRef, {
+        providerName: updates.businessName.trim().slice(0, 120),
+        name: `${updates.businessName.trim().slice(0, 80)} Settlement Desk`,
+        description: updates.description.trim().slice(0, 600),
+        depositRatePercent: Math.max(0, Number(updates.cashInFeePercent || 0)),
+        withdrawalRatePercent: Math.max(0, Number(updates.cashOutFeePercent || 0)),
+        minAmountKsh: Math.max(1, Number(updates.minAmountKsh || 100)),
+        maxAmountKsh: Math.max(Number(updates.minAmountKsh || 100), Number(updates.maxAmountKsh || 500000)),
+      });
+    }
+
+    const logId = `log_${uidSuffix()}_ppu`;
+    batch.set(doc(db, 'auditLogs', logId), {
+      id: logId,
+      actorUid: providerUid,
+      actorLabel,
+      action: 'PROVIDER_PROFILE_UPDATED',
+      targetType: 'PROVIDER',
+      targetId: providerUid,
+      summary: `Updated funding provider profile for ${updates.businessName.trim()}.`,
+      createdAt: now,
+    });
+
+    await batch.commit();
+    void emitRealtimeEvent({
+      topic: 'provider',
+      event: 'escrow:updated',
+      actorUid: providerUid,
+      broadcastMarket: true,
+      payload: { providerUid, profileUpdated: true },
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `escrowProviders/${providerUid}`);
+  }
+}
+
+export async function adminManageFundingProvider(params: {
+  adminUid: string;
+  adminLabel: string;
+  providerUid: string;
+  action: 'APPROVE' | 'REJECT' | 'REQUEST_INFO' | 'SUSPEND' | 'REACTIVATE' | 'REMOVE';
+  note?: string;
+}): Promise<string> {
+  const { adminUid, adminLabel, providerUid, action, note } = params;
+  const meta = await fetchClientMeta();
+  const txCode = generateMalipoCode('TX-MALIPO');
+  const now = nowIso();
+  const defaultFundId = `fund_default_${providerUid}`;
+
+  try {
+    const provRef = doc(db, 'escrowProviders', providerUid);
+    const appRef = doc(db, 'providerApplications', providerUid);
+    const userRef = doc(db, 'users', providerUid);
+    const provSnap = await getDoc(provRef);
+    if (!provSnap.exists()) throw new Error('Funding provider record not found.');
+    const prov = provSnap.data() as EscrowProvider;
+    const prevStatus = prov.status;
+    const cleanNote = (note || '').trim().slice(0, 500);
+
+    if (action === 'APPROVE' || action === 'REACTIVATE') {
+      const fRef = doc(db, 'escrowFunds', defaultFundId);
+      const fSnap = await getDoc(fRef);
+      const batch = writeBatch(db);
+      batch.update(provRef, {
+        status: 'ACTIVE',
+        infoRequested: false,
+        defaultFundId,
+        ...(cleanNote ? { adminNote: cleanNote } : { adminNote: '' }),
+        updatedAt: now,
+      });
+      const appSnap = await getDoc(appRef);
+      if (appSnap.exists()) {
+        batch.update(appRef, {
+          status: 'ACTIVE',
+          infoRequested: false,
+          adminNote: cleanNote,
+          updatedAt: now,
+        });
+      }
+      batch.set(userRef, { isProvider: true, updatedAt: now }, { merge: true });
+
+      if (fSnap.exists()) {
+        batch.update(fRef, { status: 'ACTIVE' });
+      } else {
+        const appData = appSnap.exists() ? (appSnap.data() as ProviderApplication) : null;
+        batch.set(fRef, {
+          id: defaultFundId,
+          providerUid,
+          providerName: prov.businessName,
+          name: `${prov.businessName.slice(0, 80)} Settlement Desk`,
+          description: (prov.description || 'Verified funding provider settlement desk.').slice(0, 600),
+          depositRatePercent: Number(prov.cashInFeePercent || 0),
+          withdrawalRatePercent: Number(prov.cashOutFeePercent || 0),
+          minAmountKsh: Number(prov.minAmountKsh || 100),
+          maxAmountKsh: Number(prov.maxAmountKsh || 500000),
+          floatlinkMasked: appData?.settlementAccountMasked || 'Verified Desk',
+          totalDepositedKsh: 0,
+          totalWithdrawnKsh: 0,
+          status: 'ACTIVE',
+          createdAt: now,
+        });
+      }
+
+      const nId = `ntf_${uidSuffix()}_pa`;
+      batch.set(doc(db, 'notifications', nId), {
+        id: nId,
+        recipientUid: providerUid,
+        title: action === 'APPROVE' ? 'Funding Provider Application Approved' : 'Provider Account Reactivated',
+        body: `${prov.businessName} is now live in the Malipo Market directory (${(prov.servicesOffered || 'BOTH').replace('_', ' ')}).`,
+        category: 'PROVIDER',
+        read: false,
+        createdAt: now,
+      });
+
+      const logId = `log_${uidSuffix()}_pm`;
+      batch.set(doc(db, 'auditLogs', logId), {
+        id: logId,
+        actorUid: adminUid,
+        actorLabel: adminLabel,
+        action: action === 'APPROVE' ? 'PROVIDER_APPROVED' : 'PROVIDER_REACTIVATED',
+        targetType: 'PROVIDER',
+        targetId: providerUid,
+        summary: `${action === 'APPROVE' ? 'Approved' : 'Reactivated'} funding provider ${prov.businessName}.${cleanNote ? ` Note: ${cleanNote}` : ''}`,
+        previousStatus: prevStatus,
+        newStatus: 'ACTIVE',
+        device: meta.device,
+        ip: meta.ip,
+        txCode,
+        createdAt: now,
+      });
+
+      await batch.commit();
+    } else if (action === 'REQUEST_INFO') {
+      const batch = writeBatch(db);
+      batch.update(provRef, {
+        infoRequested: true,
+        adminNote: cleanNote || 'Please provide additional verification details or documents.',
+        updatedAt: now,
+      });
+      const appSnap = await getDoc(appRef);
+      if (appSnap.exists()) {
+        batch.update(appRef, {
+          infoRequested: true,
+          adminNote: cleanNote || 'Please provide additional verification details or documents.',
+          updatedAt: now,
+        });
+      }
+      const nId = `ntf_${uidSuffix()}_pi`;
+      batch.set(doc(db, 'notifications', nId), {
+        id: nId,
+        recipientUid: providerUid,
+        title: 'Additional Information Requested',
+        body: `Admin requested more info for ${prov.businessName}: ${cleanNote || 'Please review your application and resubmit.'}`,
+        category: 'PROVIDER',
+        read: false,
+        createdAt: now,
+      });
+      const logId = `log_${uidSuffix()}_pir`;
+      batch.set(doc(db, 'auditLogs', logId), {
+        id: logId,
+        actorUid: adminUid,
+        actorLabel: adminLabel,
+        action: 'PROVIDER_INFO_REQUESTED',
+        targetType: 'PROVIDER',
+        targetId: providerUid,
+        summary: `Requested additional information from ${prov.businessName}.`,
+        previousStatus: prevStatus,
+        newStatus: prevStatus,
+        device: meta.device,
+        ip: meta.ip,
+        txCode,
+        createdAt: now,
+      });
+      await batch.commit();
+    } else if (action === 'SUSPEND') {
+      const fundsSnap = await getDocs(
+        query(collection(db, 'escrowFunds'), where('providerUid', '==', providerUid))
+      );
+      const batch = writeBatch(db);
+      batch.update(provRef, {
+        status: 'SUSPENDED',
+        adminNote: cleanNote || 'Suspended by administrator.',
+        updatedAt: now,
+      });
+      const appSnap = await getDoc(appRef);
+      if (appSnap.exists()) {
+        batch.update(appRef, {
+          status: 'SUSPENDED',
+          adminNote: cleanNote || 'Suspended by administrator.',
+          updatedAt: now,
+        });
+      }
+      fundsSnap.forEach((f) => batch.update(f.ref, { status: 'PAUSED' }));
+
+      const nId = `ntf_${uidSuffix()}_ps`;
+      batch.set(doc(db, 'notifications', nId), {
+        id: nId,
+        recipientUid: providerUid,
+        title: 'Funding Provider Account Suspended',
+        body: `${prov.businessName} has been suspended and removed from the public directory. ${cleanNote}`,
+        category: 'PROVIDER',
+        read: false,
+        createdAt: now,
+      });
+      const logId = `log_${uidSuffix()}_ps`;
+      batch.set(doc(db, 'auditLogs', logId), {
+        id: logId,
+        actorUid: adminUid,
+        actorLabel: adminLabel,
+        action: 'PROVIDER_SUSPENDED',
+        targetType: 'PROVIDER',
+        targetId: providerUid,
+        summary: `Suspended funding provider ${prov.businessName}. ${cleanNote}`,
+        previousStatus: prevStatus,
+        newStatus: 'SUSPENDED',
+        device: meta.device,
+        ip: meta.ip,
+        txCode,
+        createdAt: now,
+      });
+      await batch.commit();
+    } else if (action === 'REJECT') {
+      const hadPaidEntry = (prov.registrationFeeKsh || 0) >= 5000 && (prov.totalCollateralKsh || 0) >= 5000;
+      await runTransaction(db, async (tx) => {
+        const walletRef = doc(db, 'wallets', providerUid);
+        const monRef = doc(db, 'platformMonetaryState', 'global');
+        const [wSnap, mSnap, appSnap] = await Promise.all([
+          tx.get(walletRef),
+          tx.get(monRef),
+          tx.get(appRef),
+        ]);
+        tx.update(provRef, {
+          status: 'REJECTED',
+          infoRequested: false,
+          adminNote: cleanNote || 'Application rejected by administrator.',
+          ...(hadPaidEntry ? { totalCollateralKsh: 0, availableCollateralKsh: 0 } : {}),
+          updatedAt: now,
+        });
+        if (appSnap.exists()) {
+          tx.update(appRef, {
+            status: 'REJECTED',
+            infoRequested: false,
+            adminNote: cleanNote || 'Application rejected by administrator.',
+            updatedAt: now,
+          });
+        }
+        if (hadPaidEntry && wSnap.exists()) {
+          const wallet = wSnap.data() as Wallet;
+          tx.update(walletRef, {
+            availableKsh: toNumber(toDecimal(wallet.availableKsh).plus(PROVIDER_TOTAL_ENTRY_KSH)),
+            updatedAt: now,
+          });
+          if (mSnap.exists()) {
+            const mon = mSnap.data() as PlatformMonetaryState;
+            tx.update(monRef, {
+              totalInWalletsKsh: toNumber(toDecimal(mon.totalInWalletsKsh).plus(PROVIDER_TOTAL_ENTRY_KSH)),
+              totalProviderCollateralKsh: toNumber(
+                Decimal.max(0, toDecimal(mon.totalProviderCollateralKsh).minus(PROVIDER_INIT_COLLATERAL_KSH))
+              ),
+              totalTreasuryKsh: toNumber(
+                Decimal.max(0, toDecimal(mon.totalTreasuryKsh).minus(PROVIDER_REG_FEE_KSH))
+              ),
+              providerRegRevenueKsh: toNumber(
+                Decimal.max(0, toDecimal(mon.providerRegRevenueKsh || 0).minus(PROVIDER_REG_FEE_KSH))
+              ),
+              updatedAt: now,
+            });
+          }
+          const txId = `tx_${uidSuffix()}_prf`;
+          tx.set(doc(db, 'ledgerTransactions', txId), {
+            id: txId,
+            txCode,
+            type: 'REFUND' as LedgerTxType,
+            senderUid: 'TREASURY',
+            senderLabel: 'Treasury & Collateral Refund',
+            receiverUid: providerUid,
+            receiverLabel: prov.businessName,
+            amountKsh: 10000,
+            feeKsh: 0,
+            currency: 'KSH',
+            status: 'COMPLETED',
+            reference: 'Provider application rejected — KSH 10,000 refunded',
+            createdAt: now,
+          });
+        }
+        const nId = `ntf_${uidSuffix()}_prj`;
+        tx.set(doc(db, 'notifications', nId), {
+          id: nId,
+          recipientUid: providerUid,
+          title: 'Funding Provider Application Rejected',
+          body: `Your application for ${prov.businessName} was rejected. ${cleanNote || 'Please review your information before reapplying.'}`,
+          category: 'PROVIDER',
+          read: false,
+          createdAt: now,
+        });
+        const logId = `log_${uidSuffix()}_prj`;
+        tx.set(doc(db, 'auditLogs', logId), {
+          id: logId,
+          actorUid: adminUid,
+          actorLabel: adminLabel,
+          action: hadPaidEntry ? 'PROVIDER_REJECTED_REFUNDED' : 'PROVIDER_REJECTED',
+          targetType: 'PROVIDER',
+          targetId: providerUid,
+          summary: `Rejected funding provider ${prov.businessName}. ${cleanNote}`,
+          previousStatus: prevStatus,
+          newStatus: 'REJECTED',
+          device: meta.device,
+          ip: meta.ip,
+          txCode,
+          createdAt: now,
+        });
+      });
+    } else if (action === 'REMOVE') {
+      const fundsSnap = await getDocs(
+        query(collection(db, 'escrowFunds'), where('providerUid', '==', providerUid))
+      );
+      const batch = writeBatch(db);
+      fundsSnap.forEach((f) => batch.delete(f.ref));
+      batch.delete(provRef);
+      const appSnap = await getDoc(appRef);
+      if (appSnap.exists()) batch.delete(appRef);
+      batch.set(userRef, { isProvider: false, updatedAt: now }, { merge: true });
+      const nId = `ntf_${uidSuffix()}_prm`;
+      batch.set(doc(db, 'notifications', nId), {
+        id: nId,
+        recipientUid: providerUid,
+        title: 'Provider Removed From Directory',
+        body: `${prov.businessName} has been removed from Malipo Market by an administrator. ${cleanNote}`,
+        category: 'PROVIDER',
+        read: false,
+        createdAt: now,
+      });
+      const logId = `log_${uidSuffix()}_prm`;
+      batch.set(doc(db, 'auditLogs', logId), {
+        id: logId,
+        actorUid: adminUid,
+        actorLabel: adminLabel,
+        action: 'PROVIDER_REMOVED',
+        targetType: 'PROVIDER',
+        targetId: providerUid,
+        summary: `Removed funding provider ${prov.businessName} and linked directory entries.`,
+        previousStatus: prevStatus,
+        newStatus: 'REMOVED',
+        device: meta.device,
+        ip: meta.ip,
+        txCode,
+        createdAt: now,
+      });
+      await batch.commit();
+    }
+
+    void emitRealtimeEvent({
+      topic: 'provider',
+      event: 'escrow:updated',
+      actorUid: adminUid,
+      targetUids: [providerUid],
+      broadcastMarket: true,
+      payload: { providerUid, action },
+    });
+
+    return txCode;
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('permission')) throw error;
+    handleFirestoreError(error, OperationType.UPDATE, `escrowProviders/${providerUid}`);
+  }
+}
+
 export async function registerAsEscrowProvider(
   uid: string,
   userId: string,
@@ -2145,122 +2901,16 @@ export async function adminReviewProvider(
   adminUid: string,
   adminLabel: string,
   providerUid: string,
-  approve: boolean
+  approve: boolean,
+  note?: string
 ): Promise<string> {
-  const meta = await fetchClientMeta();
-  const txCode = generateMalipoCode('TX-MALIPO');
-  const now = nowIso();
-
-  try {
-    await runTransaction(db, async (tx) => {
-      const provRef = doc(db, 'escrowProviders', providerUid);
-      const userRef = doc(db, 'users', providerUid);
-      const walletRef = doc(db, 'wallets', providerUid);
-      const monRef = doc(db, 'platformMonetaryState', 'global');
-      const [pSnap, wSnap, mSnap] = await Promise.all([
-        tx.get(provRef),
-        tx.get(walletRef),
-        tx.get(monRef),
-      ]);
-      if (!pSnap.exists() || !wSnap.exists()) throw new Error('Provider or wallet not found.');
-
-      const prov = pSnap.data() as EscrowProvider;
-      const wallet = wSnap.data() as Wallet;
-      if (prov.status !== 'PENDING_APPROVAL') throw new Error('Provider is not awaiting approval.');
-
-      if (approve) {
-        tx.update(provRef, { status: 'ACTIVE', updatedAt: now });
-        tx.update(userRef, { isProvider: true, updatedAt: now });
-        const nId = `ntf_${uidSuffix()}_pa`;
-        tx.set(doc(db, 'notifications', nId), {
-          id: nId,
-          recipientUid: providerUid,
-          title: 'Escrow Provider Approved',
-          body: `${prov.businessName} is now ACTIVE. Create funds in Escrow to accept FloatLink transactions.`,
-          category: 'PROVIDER',
-          read: false,
-          createdAt: now,
-        });
-      } else {
-        tx.update(provRef, {
-          status: 'REJECTED',
-          totalCollateralKsh: 0,
-          availableCollateralKsh: 0,
-          updatedAt: now,
-        });
-        tx.update(walletRef, {
-          availableKsh: toNumber(toDecimal(wallet.availableKsh).plus(PROVIDER_TOTAL_ENTRY_KSH)),
-          updatedAt: now,
-        });
-        if (mSnap.exists()) {
-          const mon = mSnap.data() as PlatformMonetaryState;
-          tx.update(monRef, {
-            totalInWalletsKsh: toNumber(
-              toDecimal(mon.totalInWalletsKsh).plus(PROVIDER_TOTAL_ENTRY_KSH)
-            ),
-            totalProviderCollateralKsh: toNumber(
-              Decimal.max(0, toDecimal(mon.totalProviderCollateralKsh).minus(PROVIDER_INIT_COLLATERAL_KSH))
-            ),
-            totalTreasuryKsh: toNumber(
-              Decimal.max(0, toDecimal(mon.totalTreasuryKsh).minus(PROVIDER_REG_FEE_KSH))
-            ),
-            providerRegRevenueKsh: toNumber(
-              Decimal.max(0, toDecimal(mon.providerRegRevenueKsh || 0).minus(PROVIDER_REG_FEE_KSH))
-            ),
-            updatedAt: now,
-          });
-        }
-        const txId = `tx_${uidSuffix()}_prf`;
-        tx.set(doc(db, 'ledgerTransactions', txId), {
-          id: txId,
-          txCode,
-          type: 'REFUND' as LedgerTxType,
-          senderUid: 'TREASURY',
-          senderLabel: 'Treasury & Collateral Refund',
-          receiverUid: providerUid,
-          receiverLabel: prov.businessName,
-          amountKsh: 10000,
-          feeKsh: 0,
-          currency: 'KSH',
-          status: 'COMPLETED',
-          reference: 'Provider application rejected — KSH 10,000 refunded',
-          createdAt: now,
-        });
-      }
-
-      const logId = `log_${uidSuffix()}_prv`;
-      tx.set(doc(db, 'auditLogs', logId), {
-        id: logId,
-        actorUid: adminUid,
-        actorLabel: adminLabel,
-        action: approve ? 'PROVIDER_APPROVED' : 'PROVIDER_REJECTED_REFUNDED',
-        targetType: 'PROVIDER',
-        targetId: providerUid,
-        summary: approve
-          ? `Approved Escrow Provider ${prov.businessName}.`
-          : `Rejected Escrow Provider ${prov.businessName} and refunded KSH 10,000.`,
-        previousStatus: 'PENDING_APPROVAL',
-        newStatus: approve ? 'ACTIVE' : 'REJECTED',
-        device: meta.device,
-        ip: meta.ip,
-        txCode,
-        createdAt: now,
-      });
-    });
-
-    void emitRealtimeEvent({
-      topic: 'provider',
-      event: 'escrow:updated',
-      actorUid: adminUid,
-      targetUids: [providerUid],
-      payload: { providerUid, approve },
-    });
-
-    return txCode;
-  } catch (error) {
-    if (error instanceof Error && !error.message.includes('permission')) throw error;
-    handleFirestoreError(error, OperationType.UPDATE, `escrowProviders/${providerUid}`);
-  }
+  return adminManageFundingProvider({
+    adminUid,
+    adminLabel,
+    providerUid,
+    action: approve ? 'APPROVE' : 'REJECT',
+    note,
+  });
 }
 
 export async function purchaseProviderCollateral(
@@ -2582,17 +3232,23 @@ export async function initiateFundDeposit(params: {
   userUid: string;
   userName: string;
   fund: EscrowFund;
+  provider?: EscrowProvider;
   grossAmountKsh: number;
   shopName?: string;
   floatlinkReference?: string;
   depositProofUrl?: string;
+  paymentMethod?: string;
 }): Promise<{ escrowTxId: string; escrowCode: string }> {
-  const { userUid, userName, fund, grossAmountKsh, shopName, floatlinkReference, depositProofUrl } = params;
-  if (grossAmountKsh < fund.minAmountKsh || grossAmountKsh > fund.maxAmountKsh) {
-    throw new Error(
-      `Amount must be between KSH ${fund.minAmountKsh.toLocaleString()} and KSH ${fund.maxAmountKsh.toLocaleString()}.`
-    );
-  }
+  const { userUid, userName, fund, provider, grossAmountKsh, shopName, floatlinkReference, depositProofUrl, paymentMethod } = params;
+  await validateCashRequestApi({
+    type: 'DEPOSIT',
+    providerStatus: provider?.status || 'ACTIVE',
+    servicesOffered: provider?.servicesOffered || 'BOTH',
+    amountKsh: grossAmountKsh,
+    minAmountKsh: fund.minAmountKsh,
+    maxAmountKsh: fund.maxAmountKsh,
+  });
+
   const meta = await fetchClientMeta();
   const { netKsh } = computeFundNetKsh(grossAmountKsh, fund.depositRatePercent, 'DEPOSIT');
   const escrowTxId = `etx_${uidSuffix()}`;
@@ -2604,21 +3260,27 @@ export async function initiateFundDeposit(params: {
       const provRef = doc(db, 'escrowProviders', fund.providerUid);
       const walletRef = doc(db, 'wallets', userUid);
       const [pSnap, wSnap] = await Promise.all([tx.get(provRef), tx.get(walletRef)]);
-      if (!pSnap.exists()) throw new Error('Fund provider missing.');
+      if (!pSnap.exists()) throw new Error('Funding provider not found.');
       const prov = pSnap.data() as EscrowProvider;
       const wallet = wSnap.exists() ? (wSnap.data() as Wallet) : null;
 
-      if (prov.status !== 'ACTIVE') throw new Error('Fund provider is not active.');
-      if (toDecimal(prov.availableCollateralKsh).lt(netKsh)) {
-        throw new Error('Provider lacks enough available collateral for this Cash In request.');
+      if (prov.status !== 'ACTIVE') {
+        throw new Error('Only approved and active funding providers can accept Cash In requests.');
+      }
+      if (prov.servicesOffered === 'CASH_OUT') {
+        throw new Error('This provider is approved for Cash Out services only.');
       }
 
-      // Reserve collateral immediately from provider's availableCollateralKsh
-      tx.update(provRef, {
-        availableCollateralKsh: toNumber(toDecimal(prov.availableCollateralKsh).minus(netKsh)),
-        lockedCollateralKsh: toNumber(toDecimal(prov.lockedCollateralKsh).plus(netKsh)),
-        updatedAt: now,
-      });
+      // Reserve collateral only when provider holds sufficient platform collateral.
+      // Wallet is NEVER auto-credited on submission — requires verified confirmation.
+      const reserveKsh = toDecimal(prov.availableCollateralKsh).gte(netKsh) ? netKsh : 0;
+      if (reserveKsh > 0) {
+        tx.update(provRef, {
+          availableCollateralKsh: toNumber(toDecimal(prov.availableCollateralKsh).minus(reserveKsh)),
+          lockedCollateralKsh: toNumber(toDecimal(prov.lockedCollateralKsh).plus(reserveKsh)),
+          updatedAt: now,
+        });
+      }
 
       const etx: EscrowTransaction = {
         id: escrowTxId,
@@ -2631,15 +3293,16 @@ export async function initiateFundDeposit(params: {
         userName,
         shopName: shopName || fund.providerName,
         customerWalletBalanceKsh: wallet ? wallet.availableKsh : 0,
-        collateralReservedKsh: netKsh,
+        collateralReservedKsh: reserveKsh,
         depositProofUrl: depositProofUrl || '',
+        paymentMethod: (paymentMethod || 'FloatLink Transfer').slice(0, 80),
         approvalHistory: [
           {
             actor: userName,
             role: 'Depositor',
             action: 'CREATED',
             status: 'PENDING_PROVIDER',
-            note: `Cash In KSH ${grossAmountKsh.toLocaleString()} created (Net KSH ${netKsh.toLocaleString()} collateral reserved).`,
+            note: `Cash In KSH ${grossAmountKsh.toLocaleString()} submitted${floatlinkReference ? ` (Ref: ${floatlinkReference})` : ''}. Awaiting verified provider confirmation.`,
             timestamp: now,
           },
         ],
@@ -2665,12 +3328,23 @@ export async function initiateFundDeposit(params: {
         createdAt: now,
       });
 
-      const nId = `ntf_${uidSuffix()}_ed`;
-      tx.set(doc(db, 'notifications', nId), {
-        id: nId,
+      const nProv = `ntf_${uidSuffix()}_ed`;
+      tx.set(doc(db, 'notifications', nProv), {
+        id: nProv,
         recipientUid: fund.providerUid,
-        title: 'New Cash In Request (Approve Needed)',
-        body: `${escrowCode}: ${userName} created Cash In for KSH ${grossAmountKsh.toLocaleString()} (Net KSH ${netKsh.toLocaleString()}).`,
+        title: 'New Cash In Request Received',
+        body: `${escrowCode}: ${userName} submitted Cash In for KSH ${grossAmountKsh.toLocaleString()} (Net KSH ${netKsh.toLocaleString()}).`,
+        category: 'ESCROW',
+        read: false,
+        createdAt: now,
+      });
+
+      const nCust = `ntf_${uidSuffix()}_edc`;
+      tx.set(doc(db, 'notifications', nCust), {
+        id: nCust,
+        recipientUid: userUid,
+        title: 'Cash-In Request Submitted',
+        body: `${escrowCode}: Your Cash In request of KSH ${grossAmountKsh.toLocaleString()} to ${fund.providerName} is pending verification.`,
         category: 'ESCROW',
         read: false,
         createdAt: now,
@@ -2684,7 +3358,7 @@ export async function initiateFundDeposit(params: {
         action: 'CASH_IN_CREATED',
         targetType: 'ESCROW_TX',
         targetId: escrowCode,
-        summary: `Created Cash In ${escrowCode} for KSH ${grossAmountKsh}; reserved KSH ${netKsh} provider collateral.`,
+        summary: `Created Cash In ${escrowCode} for KSH ${grossAmountKsh} via ${fund.providerName} (reserved collateral: KSH ${reserveKsh}).`,
         previousStatus: 'NONE',
         newStatus: 'PENDING_PROVIDER',
         device: meta.device,
@@ -2713,17 +3387,43 @@ export async function initiateFundWithdrawal(params: {
   userUid: string;
   userName: string;
   fund: EscrowFund;
+  provider?: EscrowProvider;
   grossAmountKsh: number;
   userFloatlinkAccount: string;
   userFloatlinkName: string;
   shopName?: string;
+  paymentMethod?: string;
 }): Promise<{ escrowTxId: string; escrowCode: string }> {
-  const { userUid, userName, fund, grossAmountKsh, userFloatlinkAccount, userFloatlinkName, shopName } = params;
-  if (grossAmountKsh < fund.minAmountKsh || grossAmountKsh > fund.maxAmountKsh) {
-    throw new Error(
-      `Amount must be between KSH ${fund.minAmountKsh.toLocaleString()} and KSH ${fund.maxAmountKsh.toLocaleString()}.`
+  const { userUid, userName, fund, provider, grossAmountKsh, userFloatlinkAccount, userFloatlinkName, shopName, paymentMethod } = params;
+
+  // Duplicate pending withdrawal check
+  const existingUserTxs = await getDocs(
+    query(collection(db, 'escrowTransactions'), where('userUid', '==', userUid))
+  );
+  const hasDuplicatePending = existingUserTxs.docs.some((d) => {
+    const t = d.data() as EscrowTransaction;
+    return (
+      t.type === 'WITHDRAWAL' &&
+      t.providerUid === fund.providerUid &&
+      Math.abs(t.grossAmountKsh - grossAmountKsh) < 0.01 &&
+      ['PENDING', 'PENDING_PROVIDER', 'PROCESSING', 'PROVIDER_APPROVED', 'INFO_REQUESTED'].includes(t.status)
     );
-  }
+  });
+
+  const wCheckSnap = await getDoc(doc(db, 'wallets', userUid));
+  const currentAvailable = wCheckSnap.exists() ? (wCheckSnap.data() as Wallet).availableKsh : 0;
+
+  await validateCashRequestApi({
+    type: 'WITHDRAWAL',
+    providerStatus: provider?.status || 'ACTIVE',
+    servicesOffered: provider?.servicesOffered || 'BOTH',
+    amountKsh: grossAmountKsh,
+    minAmountKsh: fund.minAmountKsh,
+    maxAmountKsh: fund.maxAmountKsh,
+    availableWalletKsh: currentAvailable,
+    hasDuplicatePending,
+  });
+
   const meta = await fetchClientMeta();
   const { netKsh } = computeFundNetKsh(grossAmountKsh, fund.withdrawalRatePercent, 'WITHDRAWAL');
   const escrowTxId = `etx_${uidSuffix()}`;
@@ -2740,10 +3440,16 @@ export async function initiateFundWithdrawal(params: {
         tx.get(provRef),
         tx.get(monRef),
       ]);
-      if (!wSnap.exists() || !pSnap.exists()) throw new Error('Wallet or provider missing.');
+      if (!wSnap.exists() || !pSnap.exists()) throw new Error('Wallet or funding provider not found.');
       const wallet = wSnap.data() as Wallet;
       const prov = pSnap.data() as EscrowProvider;
 
+      if (prov.status !== 'ACTIVE') {
+        throw new Error('Only approved and active funding providers can process Cash Out requests.');
+      }
+      if (prov.servicesOffered === 'CASH_IN') {
+        throw new Error('This provider is approved for Cash In services only.');
+      }
       if (toDecimal(wallet.availableKsh).lt(grossAmountKsh)) {
         throw new Error('Insufficient available KSH in wallet for Cash Out.');
       }
@@ -2772,6 +3478,7 @@ export async function initiateFundWithdrawal(params: {
         });
       }
 
+      const maskedPayout = `${paymentMethod || 'FloatLink'} · ${maskFloatlinkAccount(userFloatlinkAccount)}`;
       const etx: EscrowTransaction = {
         id: escrowTxId,
         escrowCode,
@@ -2784,13 +3491,15 @@ export async function initiateFundWithdrawal(params: {
         shopName: shopName || fund.providerName,
         customerWalletBalanceKsh: toNumber(toDecimal(wallet.availableKsh).minus(grossAmountKsh)),
         collateralReservedKsh: grossAmountKsh,
+        paymentMethod: (paymentMethod || 'FloatLink Transfer').slice(0, 80),
+        payoutDetailsSummary: maskedPayout.slice(0, 200),
         approvalHistory: [
           {
             actor: userName,
             role: 'Customer',
             action: 'CREATED',
             status: 'PENDING_PROVIDER',
-            note: `Cash Out KSH ${grossAmountKsh.toLocaleString()} locked from wallet into escrow.`,
+            note: `Cash Out KSH ${grossAmountKsh.toLocaleString()} reserved from wallet into escrow.`,
             timestamp: now,
           },
         ],
@@ -2812,17 +3521,28 @@ export async function initiateFundWithdrawal(params: {
         ownerUid: userUid,
         counterpartyUid: fund.providerUid,
         escrowTxId,
-        floatlinkAccount: userFloatlinkAccount.trim(),
-        floatlinkAccountName: userFloatlinkName.trim(),
-        instructions: `Pay out KSH ${netKsh.toLocaleString()} via FloatLink to ${userFloatlinkName.trim()}.`,
+        floatlinkAccount: userFloatlinkAccount.trim().slice(0, 160),
+        floatlinkAccountName: userFloatlinkName.trim().slice(0, 120),
+        instructions: `Pay out KSH ${netKsh.toLocaleString()} via ${paymentMethod || 'FloatLink'} to ${userFloatlinkName.trim()}.`.slice(0, 400),
       });
 
-      const nId = `ntf_${uidSuffix()}_ew`;
-      tx.set(doc(db, 'notifications', nId), {
-        id: nId,
+      const nProv = `ntf_${uidSuffix()}_ew`;
+      tx.set(doc(db, 'notifications', nProv), {
+        id: nProv,
         recipientUid: fund.providerUid,
-        title: 'New Cash Out Request',
-        body: `${escrowCode}: ${userName} locked KSH ${grossAmountKsh.toLocaleString()} for FloatLink payout.`,
+        title: 'New Cash Out Request Received',
+        body: `${escrowCode}: ${userName} requested Cash Out of KSH ${grossAmountKsh.toLocaleString()} (Net payout KSH ${netKsh.toLocaleString()}).`,
+        category: 'ESCROW',
+        read: false,
+        createdAt: now,
+      });
+
+      const nCust = `ntf_${uidSuffix()}_ewc`;
+      tx.set(doc(db, 'notifications', nCust), {
+        id: nCust,
+        recipientUid: userUid,
+        title: 'Cash-Out Request Received',
+        body: `${escrowCode}: KSH ${grossAmountKsh.toLocaleString()} has been reserved from your wallet for payout via ${fund.providerName}.`,
         category: 'ESCROW',
         read: false,
         createdAt: now,
@@ -2836,7 +3556,7 @@ export async function initiateFundWithdrawal(params: {
         action: 'CASH_OUT_CREATED',
         targetType: 'ESCROW_TX',
         targetId: escrowCode,
-        summary: `Created Cash Out ${escrowCode} for KSH ${grossAmountKsh} via FloatLink.`,
+        summary: `Created Cash Out ${escrowCode} for KSH ${grossAmountKsh} via ${fund.providerName}.`,
         previousStatus: 'NONE',
         newStatus: 'PENDING_PROVIDER',
         device: meta.device,
@@ -2865,7 +3585,7 @@ export async function providerEscrowAction(params: {
   providerUid: string;
   providerLabel: string;
   escrowTxId: string;
-  action: 'APPROVE' | 'REJECT' | 'REQUEST_INFO';
+  action: 'PROCESSING' | 'APPROVE' | 'REJECT' | 'REQUEST_INFO' | 'FAIL';
   note?: string;
 }): Promise<string> {
   const { providerUid, providerLabel, escrowTxId, action, note } = params;
@@ -2881,19 +3601,44 @@ export async function providerEscrowAction(params: {
       if (!eSnap.exists()) throw new Error('Escrow request not found.');
       const etx = eSnap.data() as EscrowTransaction;
       if (etx.providerUid !== providerUid) throw new Error('Unauthorized provider action.');
-      if (['COMPLETED', 'CANCELLED', 'REJECTED', 'RESOLVED', 'DISPUTED'].includes(etx.status)) {
+      if (['COMPLETED', 'FAILED', 'CANCELLED', 'REJECTED', 'RESOLVED', 'DISPUTED'].includes(etx.status)) {
         throw new Error(`Request is already ${etx.status}.`);
       }
 
       userUidOut = etx.userUid;
       const prevStatus = etx.status;
       const history = [...(etx.approvalHistory || [])];
+      const reservedCollateral = etx.collateralReservedKsh ?? 0;
       let nextStatus: EscrowTxStatus = etx.status;
 
-      if (action === 'APPROVE') {
+      if (action === 'PROCESSING') {
+        nextStatus = 'PROCESSING';
+        history.push({
+          actor: providerLabel,
+          role: 'Funding Provider',
+          action: 'PROCESSING',
+          status: nextStatus,
+          note: note || 'Provider accepted request and started verification / processing.',
+          timestamp: now,
+        });
+        tx.update(etxRef, {
+          status: nextStatus,
+          approvalHistory: history,
+          updatedAt: now,
+        });
+        const nId = `ntf_${uidSuffix()}_prc`;
+        tx.set(doc(db, 'notifications', nId), {
+          id: nId,
+          recipientUid: etx.userUid,
+          title: etx.type === 'DEPOSIT' ? 'Cash-In Processing Started' : 'Cash-Out Processing Started',
+          body: `${etx.escrowCode}: ${providerLabel} has started processing your request.`,
+          category: 'ESCROW',
+          read: false,
+          createdAt: now,
+        });
+      } else if (action === 'APPROVE') {
         const bothConfirmed = etx.userConfirmed === true;
         if (bothConfirmed) {
-          // Settle atomically if user somehow already confirmed
           const provRef = doc(db, 'escrowProviders', etx.providerUid);
           const userWalletRef = doc(db, 'wallets', etx.userUid);
           const fundRef = doc(db, 'escrowFunds', etx.fundId);
@@ -2910,8 +3655,8 @@ export async function providerEscrowAction(params: {
 
           if (etx.type === 'DEPOSIT') {
             tx.update(provRef, {
-              lockedCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.lockedCollateralKsh).minus(etx.netKsh))),
-              totalCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.totalCollateralKsh).minus(etx.netKsh))),
+              lockedCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.lockedCollateralKsh).minus(reservedCollateral))),
+              totalCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.totalCollateralKsh).minus(reservedCollateral))),
               totalVolumeKsh: toNumber(toDecimal(prov.totalVolumeKsh || 0).plus(etx.netKsh)),
               updatedAt: now,
             });
@@ -2929,9 +3674,16 @@ export async function providerEscrowAction(params: {
               const mon = mSnap.data() as PlatformMonetaryState;
               tx.update(monRef, {
                 totalProviderCollateralKsh: toNumber(
-                  Decimal.max(0, toDecimal(mon.totalProviderCollateralKsh).minus(etx.netKsh))
+                  Decimal.max(0, toDecimal(mon.totalProviderCollateralKsh).minus(reservedCollateral))
                 ),
                 totalInWalletsKsh: toNumber(toDecimal(mon.totalInWalletsKsh).plus(etx.netKsh)),
+                ...(reservedCollateral < etx.netKsh
+                  ? {
+                      totalInPlatformKsh: toNumber(
+                        toDecimal(mon.totalInPlatformKsh).plus(toDecimal(etx.netKsh).minus(reservedCollateral))
+                      ),
+                    }
+                  : {}),
                 updatedAt: now,
               });
             }
@@ -2961,7 +3713,7 @@ export async function providerEscrowAction(params: {
           role: 'Funding Provider',
           action: 'PROVIDER_APPROVED',
           status: nextStatus,
-          note: note || 'Funding Provider approved FloatLink settlement; awaiting Depositor final confirmation.',
+          note: note || 'Funding Provider verified and approved payment; awaiting customer confirmation.',
           timestamp: now,
         });
 
@@ -2976,8 +3728,8 @@ export async function providerEscrowAction(params: {
         tx.set(doc(db, 'notifications', nId), {
           id: nId,
           recipientUid: etx.userUid,
-          title: 'Funding Provider Approved Request',
-          body: `${etx.escrowCode} (${etx.type === 'DEPOSIT' ? 'Cash In' : 'Cash Out'}) approved by ${providerLabel}. Click Confirm to release funds.`,
+          title: etx.type === 'DEPOSIT' ? 'Cash-In Payment Confirmed by Provider' : 'Cash-Out Payout Confirmed by Provider',
+          body: `${etx.escrowCode} verified by ${providerLabel}. Click Confirm to finalize and release.`,
           category: 'ESCROW',
           read: false,
           createdAt: now,
@@ -2989,13 +3741,13 @@ export async function providerEscrowAction(params: {
           role: 'Funding Provider',
           action: 'REQUEST_INFO',
           status: nextStatus,
-          note: note || 'Additional FloatLink receipt/reference requested.',
+          note: note || 'Additional payment receipt or reference requested.',
           timestamp: now,
         });
 
         tx.update(etxRef, {
           status: nextStatus,
-          infoRequestedNote: note || 'Please provide clearer FloatLink receipt or transaction reference.',
+          infoRequestedNote: note || 'Please provide clearer payment receipt or transaction reference.',
           approvalHistory: history,
           updatedAt: now,
         });
@@ -3005,13 +3757,13 @@ export async function providerEscrowAction(params: {
           id: nId,
           recipientUid: etx.userUid,
           title: 'More Information Requested',
-          body: `${etx.escrowCode}: ${note || 'Provider requested FloatLink proof or reference.'}`,
+          body: `${etx.escrowCode}: ${note || 'Provider requested payment proof or reference.'}`,
           category: 'ESCROW',
           read: false,
           createdAt: now,
         });
-      } else if (action === 'REJECT') {
-        nextStatus = 'REJECTED';
+      } else if (action === 'REJECT' || action === 'FAIL') {
+        nextStatus = action === 'FAIL' ? 'FAILED' : 'REJECTED';
         const provRef = doc(db, 'escrowProviders', etx.providerUid);
         const userWalletRef = doc(db, 'wallets', etx.userUid);
         const monRef = doc(db, 'platformMonetaryState', 'global');
@@ -3025,14 +3777,15 @@ export async function providerEscrowAction(params: {
         const uw = uwSnap.data() as Wallet;
 
         if (etx.type === 'DEPOSIT') {
-          // Restore reserved collateral back to provider availableCollateral
-          tx.update(provRef, {
-            lockedCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.lockedCollateralKsh).minus(etx.netKsh))),
-            availableCollateralKsh: toNumber(toDecimal(prov.availableCollateralKsh).plus(etx.netKsh)),
-            updatedAt: now,
-          });
+          if (reservedCollateral > 0) {
+            tx.update(provRef, {
+              lockedCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.lockedCollateralKsh).minus(reservedCollateral))),
+              availableCollateralKsh: toNumber(toDecimal(prov.availableCollateralKsh).plus(reservedCollateral)),
+              updatedAt: now,
+            });
+          }
         } else {
-          // Return user's locked withdrawal KSH back to user's wallet
+          // Refund user's locked withdrawal KSH back to user's wallet atomically
           tx.update(provRef, {
             lockedCollateralKsh: toNumber(
               Decimal.max(0, toDecimal(prov.lockedCollateralKsh).minus(etx.grossAmountKsh))
@@ -3061,15 +3814,17 @@ export async function providerEscrowAction(params: {
         history.push({
           actor: providerLabel,
           role: 'Funding Provider',
-          action: 'REJECTED',
+          action: nextStatus,
           status: nextStatus,
-          note: note || 'Funding Provider rejected request; funds never released from escrow.',
+          note: note || `Funding Provider marked request ${nextStatus}; locked funds restored.`,
           timestamp: now,
         });
 
         tx.update(etxRef, {
           status: nextStatus,
-          rejectionReason: note || 'Rejected by Funding Provider',
+          ...(action === 'FAIL'
+            ? { failureReason: note || 'Marked failed by Funding Provider' }
+            : { rejectionReason: note || 'Rejected by Funding Provider' }),
           approvalHistory: history,
           updatedAt: now,
         });
@@ -3078,8 +3833,11 @@ export async function providerEscrowAction(params: {
         tx.set(doc(db, 'notifications', nId), {
           id: nId,
           recipientUid: etx.userUid,
-          title: 'Escrow Request Declined',
-          body: `${etx.escrowCode} was declined by ${providerLabel}: ${note || 'No reason provided.'}`,
+          title:
+            etx.type === 'WITHDRAWAL'
+              ? `Cash-Out ${action === 'FAIL' ? 'Failed' : 'Rejected'} & Refunded`
+              : `Cash-In Request ${action === 'FAIL' ? 'Failed' : 'Rejected'}`,
+          body: `${etx.escrowCode} was ${nextStatus.toLowerCase()} by ${providerLabel}: ${note || 'No reason provided.'}`,
           category: 'ESCROW',
           read: false,
           createdAt: now,
@@ -3142,13 +3900,14 @@ export async function depositorEscrowAction(params: {
       if (!eSnap.exists()) throw new Error('Escrow transaction not found.');
       const etx = eSnap.data() as EscrowTransaction;
       if (etx.userUid !== userUid) throw new Error('Only the depositor can perform this action.');
-      if (['COMPLETED', 'CANCELLED', 'REJECTED', 'RESOLVED', 'DISPUTED'].includes(etx.status)) {
+      if (['COMPLETED', 'FAILED', 'CANCELLED', 'REJECTED', 'RESOLVED', 'DISPUTED'].includes(etx.status)) {
         throw new Error(`Cannot modify transaction in status ${etx.status}.`);
       }
 
       providerUidOut = etx.providerUid;
       const prevStatus = etx.status;
       const history = [...(etx.approvalHistory || [])];
+      const reservedCollateral = etx.collateralReservedKsh ?? 0;
       let nextStatus: EscrowTxStatus = etx.status;
 
       if (action === 'SUBMIT_INFO') {
@@ -3158,7 +3917,7 @@ export async function depositorEscrowAction(params: {
           role: 'Depositor',
           action: 'SUBMIT_INFO',
           status: nextStatus,
-          note: note || floatlinkReference || 'Submitted updated FloatLink proof/reference.',
+          note: note || floatlinkReference || 'Submitted updated payment proof/reference.',
           timestamp: now,
         });
         tx.update(etxRef, {
@@ -3171,7 +3930,7 @@ export async function depositorEscrowAction(params: {
       } else if (action === 'CONFIRM') {
         if (!etx.providerConfirmed) {
           throw new Error(
-            'Two-Party Escrow Guard: Funding Provider must approve this request before you confirm fund release.'
+            'Verification Required: The Funding Provider must verify and approve this transaction before funds can be released.'
           );
         }
 
@@ -3191,10 +3950,9 @@ export async function depositorEscrowAction(params: {
         const userWallet = uwSnap.data() as Wallet;
 
         if (etx.type === 'DEPOSIT') {
-          // Cash In Dual Approved: Provider collateral decreases by netKsh; Depositor wallet increases by netKsh
           tx.update(provRef, {
-            lockedCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.lockedCollateralKsh).minus(etx.netKsh))),
-            totalCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.totalCollateralKsh).minus(etx.netKsh))),
+            lockedCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.lockedCollateralKsh).minus(reservedCollateral))),
+            totalCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.totalCollateralKsh).minus(reservedCollateral))),
             totalVolumeKsh: toNumber(toDecimal(prov.totalVolumeKsh || 0).plus(etx.netKsh)),
             updatedAt: now,
           });
@@ -3212,14 +3970,20 @@ export async function depositorEscrowAction(params: {
             const mon = mSnap.data() as PlatformMonetaryState;
             tx.update(monRef, {
               totalProviderCollateralKsh: toNumber(
-                Decimal.max(0, toDecimal(mon.totalProviderCollateralKsh).minus(etx.netKsh))
+                Decimal.max(0, toDecimal(mon.totalProviderCollateralKsh).minus(reservedCollateral))
               ),
               totalInWalletsKsh: toNumber(toDecimal(mon.totalInWalletsKsh).plus(etx.netKsh)),
+              ...(reservedCollateral < etx.netKsh
+                ? {
+                    totalInPlatformKsh: toNumber(
+                      toDecimal(mon.totalInPlatformKsh).plus(toDecimal(etx.netKsh).minus(reservedCollateral))
+                    ),
+                  }
+                : {}),
               updatedAt: now,
             });
           }
         } else {
-          // Cash Out Dual Approved: move lockedCollateral -> availableCollateral on provider
           tx.update(provRef, {
             lockedCollateralKsh: toNumber(
               Decimal.max(0, toDecimal(prov.lockedCollateralKsh).minus(etx.grossAmountKsh))
@@ -3244,8 +4008,8 @@ export async function depositorEscrowAction(params: {
           status: nextStatus,
           note:
             etx.type === 'DEPOSIT'
-              ? `Dual approval complete: released KSH ${etx.netKsh.toLocaleString()} into customer wallet.`
-              : `Dual approval complete: released Cash Out payout KSH ${etx.netKsh.toLocaleString()} via FloatLink.`,
+              ? `Verified dual approval complete: credited KSH ${etx.netKsh.toLocaleString()} into customer wallet.`
+              : `Verified dual approval complete: finalized Cash Out payout KSH ${etx.netKsh.toLocaleString()}.`,
           timestamp: now,
         });
 
@@ -3271,7 +4035,7 @@ export async function depositorEscrowAction(params: {
           feeKsh: toNumber(toDecimal(etx.grossAmountKsh).minus(etx.netKsh)),
           currency: 'KSH',
           status: 'COMPLETED',
-          reference: `FloatLink ${etx.type === 'DEPOSIT' ? 'Cash In' : 'Cash Out'} Dual-Approved (${etx.fundName})`,
+          reference: `${etx.type === 'DEPOSIT' ? 'Cash In' : 'Cash Out'} Verified (${etx.providerName})`,
           escrowId: etx.escrowCode,
           createdAt: now,
         });
@@ -3280,8 +4044,22 @@ export async function depositorEscrowAction(params: {
         tx.set(doc(db, 'notifications', nProv), {
           id: nProv,
           recipientUid: etx.providerUid,
-          title: `${etx.escrowCode} Completed`,
-          body: `${userLabel} confirmed final release for ${etx.escrowCode}.`,
+          title: 'Transaction Completed',
+          body: `${etx.escrowCode}: ${userLabel} confirmed completion.`,
+          category: 'ESCROW',
+          read: false,
+          createdAt: now,
+        });
+
+        const nCust = `ntf_${uidSuffix()}_dcc`;
+        tx.set(doc(db, 'notifications', nCust), {
+          id: nCust,
+          recipientUid: etx.userUid,
+          title: etx.type === 'DEPOSIT' ? 'Cash-In Payment Confirmed' : 'Cash-Out Completed',
+          body:
+            etx.type === 'DEPOSIT'
+              ? `${etx.escrowCode}: KSH ${etx.netKsh.toLocaleString()} credited to your Malipo wallet.`
+              : `${etx.escrowCode}: Cash Out payout of KSH ${etx.netKsh.toLocaleString()} is complete.`,
           category: 'ESCROW',
           read: false,
           createdAt: now,
@@ -3301,11 +4079,13 @@ export async function depositorEscrowAction(params: {
         const uw = uwSnap.data() as Wallet;
 
         if (etx.type === 'DEPOSIT') {
-          tx.update(provRef, {
-            lockedCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.lockedCollateralKsh).minus(etx.netKsh))),
-            availableCollateralKsh: toNumber(toDecimal(prov.availableCollateralKsh).plus(etx.netKsh)),
-            updatedAt: now,
-          });
+          if (reservedCollateral > 0) {
+            tx.update(provRef, {
+              lockedCollateralKsh: toNumber(Decimal.max(0, toDecimal(prov.lockedCollateralKsh).minus(reservedCollateral))),
+              availableCollateralKsh: toNumber(toDecimal(prov.availableCollateralKsh).plus(reservedCollateral)),
+              updatedAt: now,
+            });
+          }
         } else {
           tx.update(provRef, {
             lockedCollateralKsh: toNumber(
@@ -3337,7 +4117,7 @@ export async function depositorEscrowAction(params: {
           role: 'Depositor',
           action: 'CANCELLED',
           status: nextStatus,
-          note: note || 'Depositor cancelled pending escrow request.',
+          note: note || 'Customer cancelled pending request.',
           timestamp: now,
         });
 
@@ -3345,6 +4125,17 @@ export async function depositorEscrowAction(params: {
           status: nextStatus,
           approvalHistory: history,
           updatedAt: now,
+        });
+
+        const nProv = `ntf_${uidSuffix()}_can`;
+        tx.set(doc(db, 'notifications', nProv), {
+          id: nProv,
+          recipientUid: etx.providerUid,
+          title: 'Transaction Cancelled',
+          body: `${etx.escrowCode} (${etx.type === 'DEPOSIT' ? 'Cash In' : 'Cash Out'}) was cancelled by ${userLabel}.`,
+          category: 'ESCROW',
+          read: false,
+          createdAt: now,
         });
       }
 

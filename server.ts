@@ -240,6 +240,129 @@ async function bootstrap() {
     return res.status(result.status).json(result.body);
   });
 
+  const ValidateProviderApplicationSchema = z.object({
+    businessName: z.string().trim().min(2, 'Business or provider name is required.').max(120),
+    providerType: z.string().trim().min(2, 'Select a provider type.').max(64),
+    contactPerson: z.string().trim().min(2, 'Contact person is required.').max(120),
+    phone: z.string().trim().min(7, 'Enter a valid phone number.').max(40),
+    email: z.string().trim().email('Enter a valid email address.').max(160),
+    location: z.string().trim().min(2, 'Business location is required.').max(160),
+    description: z.string().trim().min(10, 'Provide a brief description (at least 10 characters).').max(1000),
+    servicesOffered: z.enum(['CASH_IN', 'CASH_OUT', 'BOTH']),
+    cashInFeePercent: z.number().min(0).max(25),
+    cashOutFeePercent: z.number().min(0).max(25),
+    minAmountKsh: z.number().min(1),
+    maxAmountKsh: z.number().min(1),
+    paymentMethods: z.array(z.string().min(1).max(60)).min(1, 'Select at least one supported payment method.').max(10),
+  });
+
+  app.post('/api/providers/validate-application', (req, res) => {
+    const parsed = ValidateProviderApplicationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        allowed: false,
+        error: parsed.error.issues[0]?.message || 'Invalid provider application details.',
+      });
+    }
+    if (parsed.data.maxAmountKsh < parsed.data.minAmountKsh) {
+      return res.status(400).json({
+        allowed: false,
+        error: 'Maximum transaction limit must be greater than or equal to the minimum limit.',
+      });
+    }
+    return res.json({ allowed: true });
+  });
+
+  const ValidateCashRequestSchema = z.object({
+    type: z.enum(['DEPOSIT', 'WITHDRAWAL']),
+    providerStatus: z.string().min(1),
+    servicesOffered: z.enum(['CASH_IN', 'CASH_OUT', 'BOTH']).optional(),
+    amountKsh: z.number().positive('Amount must be greater than KSH 0.'),
+    minAmountKsh: z.number().min(0),
+    maxAmountKsh: z.number().min(0),
+    availableWalletKsh: z.number().min(0).optional(),
+    hasDuplicatePending: z.boolean().optional(),
+  });
+
+  function evaluateCashRequest(body: unknown) {
+    const parsed = ValidateCashRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return {
+        status: 400,
+        body: { allowed: false, error: parsed.error.issues[0]?.message || 'Invalid transaction request.' },
+      };
+    }
+    const {
+      type,
+      providerStatus,
+      servicesOffered = 'BOTH',
+      amountKsh,
+      minAmountKsh,
+      maxAmountKsh,
+      availableWalletKsh = 0,
+      hasDuplicatePending = false,
+    } = parsed.data;
+
+    if (providerStatus !== 'ACTIVE') {
+      return {
+        status: 403,
+        body: { allowed: false, error: 'Only approved and active funding providers can process transactions.' },
+      };
+    }
+    if (type === 'DEPOSIT' && servicesOffered === 'CASH_OUT') {
+      return {
+        status: 400,
+        body: { allowed: false, error: 'This provider is approved for Cash Out services only.' },
+      };
+    }
+    if (type === 'WITHDRAWAL' && servicesOffered === 'CASH_IN') {
+      return {
+        status: 400,
+        body: { allowed: false, error: 'This provider is approved for Cash In services only.' },
+      };
+    }
+    if (amountKsh < minAmountKsh || amountKsh > maxAmountKsh) {
+      return {
+        status: 400,
+        body: {
+          allowed: false,
+          error: `Amount must be between KSH ${minAmountKsh.toLocaleString()} and KSH ${maxAmountKsh.toLocaleString()}.`,
+        },
+      };
+    }
+    if (type === 'WITHDRAWAL') {
+      if (hasDuplicatePending) {
+        return {
+          status: 409,
+          body: {
+            allowed: false,
+            error: 'A matching Cash Out request is already pending with this provider. Track or cancel it before submitting another.',
+          },
+        };
+      }
+      if (availableWalletKsh < amountKsh) {
+        return {
+          status: 400,
+          body: {
+            allowed: false,
+            error: 'Insufficient available KSH wallet balance for this withdrawal.',
+          },
+        };
+      }
+    }
+    return { status: 200, body: { allowed: true } };
+  }
+
+  app.post('/api/escrow/validate-cash-in', (req, res) => {
+    const result = evaluateCashRequest({ ...req.body, type: 'DEPOSIT' });
+    return res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/escrow/validate-cash-out', (req, res) => {
+    const result = evaluateCashRequest({ ...req.body, type: 'WITHDRAWAL' });
+    return res.status(result.status).json(result.body);
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },

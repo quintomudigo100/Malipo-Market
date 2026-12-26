@@ -1,5 +1,5 @@
 import heroMalipoShowcase from '../assets/images/hero_malipo_showcase_1796731671604.jpg';
-import type { Category, EscrowFund, EscrowProvider } from '../types/malipo';
+import type { Category } from '../types/malipo';
 
 export const KENYA_COUNTIES = [
   'Nairobi',
@@ -122,7 +122,7 @@ export const HERO_BANNER_IMAGE = heroMalipoShowcase;
 /**
  * Legacy demonstration record IDs previously seeded by early versions of the app.
  * Retained strictly so the one-time admin cleanup deletes them from Firestore without
- * affecting any genuine user-created shops or product listings.
+ * affecting any genuine user-created shops, product listings, or funding providers.
  */
 export const LEGACY_DEMO_SHOP_IDS: readonly string[] = [
   'shop_westlands_tech',
@@ -140,62 +140,28 @@ export const LEGACY_DEMO_PRODUCT_IDS: readonly string[] = [
   'prod_showroom_audio_pack',
 ];
 
-export function buildSeedProviderAndFunds(adminUid: string): {
-  provider: EscrowProvider;
-  funds: EscrowFund[];
-} {
-  const now = new Date().toISOString();
-  const provider: EscrowProvider = {
-    uid: adminUid,
-    userId: 'USR-ML-000001',
-    businessName: 'Savannah FloatLink Settlement Desk',
-    status: 'ACTIVE',
-    registrationFeeKsh: 5000,
-    totalCollateralKsh: 500000,
-    availableCollateralKsh: 500000,
-    lockedCollateralKsh: 0,
-    platformContributedKsh: 50000,
-    discountedPurchasedKsh: 0,
-    totalVolumeKsh: 0,
-    rating: 4.9,
-    registeredAt: now,
-    updatedAt: now,
-  };
+export const LEGACY_DEMO_FUND_IDS: readonly string[] = [
+  'fund_savannah_express',
+  'fund_mombasa_trade',
+];
 
-  const funds: EscrowFund[] = [
-    {
-      id: 'fund_savannah_express',
-      providerUid: adminUid,
-      providerName: 'Savannah FloatLink Settlement Desk',
-      name: 'Nairobi Instant FloatLink Desk',
-      description: 'Low-fee FloatLink KSH settlement pool backed by locked provider collateral for fast deposits and payouts.',
-      depositRatePercent: 0.5,
-      withdrawalRatePercent: 0.75,
-      minAmountKsh: 500,
-      maxAmountKsh: 250000,
-      floatlinkMasked: 'FL-N••••882',
-      totalDepositedKsh: 0,
-      totalWithdrawnKsh: 0,
-      status: 'ACTIVE',
-      createdAt: now,
-    },
-    {
-      id: 'fund_mombasa_trade',
-      providerUid: adminUid,
-      providerName: 'Savannah FloatLink Settlement Desk',
-      name: 'Coastal Merchant FloatLink Pool',
-      description: 'High-limit FloatLink escrow corridor ideal for merchant restocking and large Lipa Pole Pole wallet funding.',
-      depositRatePercent: 0.4,
-      withdrawalRatePercent: 0.6,
-      minAmountKsh: 5000,
-      maxAmountKsh: 450000,
-      floatlinkMasked: 'FL-M••••419',
-      totalDepositedKsh: 0,
-      totalWithdrawnKsh: 0,
-      status: 'ACTIVE',
-      createdAt: now,
-    },
-  ];
+export const LEGACY_DEMO_PROVIDER_NAMES: readonly string[] = [
+  'Savannah FloatLink Settlement Desk',
+];
 
-  return { provider, funds };
-}
+export const PROVIDER_TYPES: readonly string[] = [
+  'Registered Business',
+  'Payment Agent',
+  'Financial Service Provider',
+  'Individual Provider',
+  'SACCO / Cooperative Desk',
+];
+
+export const PROVIDER_PAYMENT_METHODS: readonly string[] = [
+  'FloatLink Transfer',
+  'M-Pesa Paybill / Till',
+  'M-Pesa Send Money',
+  'Bank Transfer (EFT / RTGS)',
+  'PesaLink',
+  'Cash Agent Desk',
+];
